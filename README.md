@@ -69,7 +69,7 @@ pub fn Value.as_str(value: Value) -> Option<view str>
 - Keys and values are decoded as in the `http` package: `%XX` is a byte and `+` is a space. `%5B` and `%5D` in a key are brackets too.
 - A key without `=` has the value `""`. Empty parameters, as in `a=1&&b=2`, are skipped. The first name can be empty: `=1` gives `{"": "1"}`.
 
-A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the byte offset `at` where the parameter starts.
+A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the byte offset `at` where the parameter starts. If several arrays have a gap, `at` is in one of them, not always the first.
 
 | Kind | Example |
 |---|---|
@@ -91,7 +91,7 @@ HTML forms and many APIs repeat a plain key, as in `tag=a&tag=b`. The option `re
 | `.Last` | `{tag: "b"}` |
 | `.List` | `{tag: ["a", "b"]}` |
 
-With `.List`, a key that is there once still gives text: `tag=a` is `{tag: "a"}`.
+With `.List`, a key that is there once still gives text: `tag=a` is `{tag: "a"}`. `format` writes the array with `[]`. That is one more bracket part, so reading it back can need a higher `max_depth`.
 
 ### Limits
 

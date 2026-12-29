@@ -11,7 +11,7 @@ pub enum Value {
     Object(Vec<(str, Value)>),
 }
 
-/// What `parse` does when a key without `[]` at its end is there more than once, as in `tag=a&tag=b`.
+/// What `parse` does when a key without `[]` is there more than once, as in `tag=a&tag=b`.
 @derive(Copy, Eq, Show)
 pub enum Repeated {
     /// Fail with `Duplicate`.
@@ -20,7 +20,8 @@ pub enum Repeated {
     First,
     /// Keep the last value.
     Last,
-    /// Make a `List` of all values. A key that is there once still gives a `Str`.
+    /// Make a `List` of all values. A key that is there once still gives a `Str`. The `List` can be one
+    /// level deeper than `max_depth`, because it has no brackets in the query.
     List,
 }
 
@@ -41,7 +42,8 @@ pub struct Options {
 @derive(Copy, Eq, Show)
 pub struct ParseError {
     pub kind: ParseError.Kind,
-    /// Where the parameter that fails starts, as a byte offset in the query.
+    /// Where the parameter that fails starts, as a byte offset in the query. If several arrays have a
+    /// gap, it is in one of them, not always the first.
     pub at: u64,
 }
 
@@ -286,7 +288,7 @@ priv fn build(move nodes: Vec<Node>) -> Value fails { ParseError } {
                 let more = std.mem.take(mut nodes[id].more)
                 if more.is_empty() { first } else {
                     let items: Vec<Value> = [move first]
-                    for text in more { items.push(.Str(text.clone())) }
+                    for text in move more { items.push(.Str(text)) }
                     .List(move items)
                 }
             },
