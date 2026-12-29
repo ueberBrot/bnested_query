@@ -1,0 +1,307 @@
+namespace nested_query
+
+priv fn text(s: str) -> Value { .Str(s.clone()) }
+
+/// An `Object` with one name.
+priv fn one(name: str, move value: Value) -> Value { .Object([(name.clone(), move value)]) }
+
+/// The error of a query that must fail.
+priv fn failure(query: str, options: Options = .{}) -> Option<ParseError> {
+    (try parse(query, options)).err()
+}
+
+priv fn error(kind: ParseError.Kind, at: u64) -> Option<ParseError> { .Some(ParseError { kind, at }) }
+
+/// The error of a tree that must fail.
+priv fn unwritable(tree: Value) -> Option<FormatError> { (try format(tree)).err() }
+
+priv fn format_error(kind: FormatError.Kind, key: str) -> Option<FormatError> {
+    .Some(FormatError { kind, key: key.clone() })
+}
+
+test "flat keys keep their order" {
+    assert parse("b=2&a=1")? == .Object([("b", text("2")), ("a", text("1"))])
+    assert parse("0=x&1=y")? == .Object([("0", text("x")), ("1", text("y"))])
+}
+
+test "names in brackets nest" {
+    assert parse("a[b]=c")? == one("a", one("b", text("c")))
+    assert parse("a[b][c][d]=e")? == one("a", one("b", one("c", one("d", text("e")))))
+    let tree = parse("a[y]=1&b=2&a[x]=3")?
+    assert tree == .Object([("a", .Object([("y", text("1")), ("x", text("3"))])), ("b", text("2"))])
+}
+
+test "empty brackets add items to an array" {
+    assert parse("a[]=1")? == one("a", .List([text("1")]))
+    assert parse("a[]=1&b=x&a[]=1")? == .Object([("a", .List([text("1"), text("1")])), ("b", text("x"))])
+    assert parse("a[][b]=1&a[][b]=2")? == one("a", .List([one("b", text("1")), one("b", text("2"))]))
+    assert parse("a[][]=1&a[][]=2")? == one("a", .List([.List([text("1")]), .List([text("2")])]))
+}
+
+test "indexes set the order of an array" {
+    assert parse("a[0]=1")? == one("a", .List([text("1")]))
+    assert parse("a[2]=z&a[0]=x&a[1]=y")? == one("a", .List([text("x"), text("y"), text("z")]))
+    assert parse("a[1][b]=2&a[0][b]=1&a[1][c]=3")? == one("a", .List([
+        one("b", text("1")),
+        .Object([("b", text("2")), ("c", text("3"))]),
+    ]))
+    assert parse("a[01]=y&a[00]=x")? == one("a", .List([text("x"), text("y")]))
+}
+
+test "only a part of digits is an index" {
+    for name in ["1a", "-1", "+1", "1.0", " 1", "0x1", "١"] {
+        let query = "a["
+        std.url.encode_component(mut query, name)
+        query.push("]=x")
+        assert parse(query)? == one("a", one(name, text("x")))
+    }
+}
+
+test "a second value for a key fails" {
+    assert failure("a=1&a=2") == error(.Duplicate, 4)
+    assert failure("a[b]=1&a[b]=1") == error(.Duplicate, 7)
+    assert failure("a[0]=1&a[0]=2") == error(.Duplicate, 7)
+    assert failure("a[1]=1&a[01]=2") == error(.Duplicate, 7)
+    assert failure("a&a") == error(.Duplicate, 2)
+    assert failure("a%5Bb]=1&%61[b]=2") == error(.Duplicate, 9)
+}
+
+test "a key that is used in two ways fails" {
+    let kinds = ["a=1", "a[b]=1", "a[]=1", "a[0]=1"]
+    for first in kinds {
+        for second in kinds {
+            if first != second {
+                assert failure("$first&$second") == error(.Conflict, first.len() + 1)
+            }
+        }
+    }
+    assert failure("x[a][b]=1&x[a]=2") == error(.Conflict, 10)
+}
+
+test "a gap in an array fails" {
+    assert failure("a[1]=x") == error(.Gap, 0)
+    assert failure("a[0]=x&a[3]=z&a[1]=y") == error(.Gap, 7)
+    assert failure("a[0][b][1]=x") == error(.Gap, 0)
+}
+
+test "brackets that do not pair up fail" {
+    for key in ["a[", "a]", "a[b", "a[b]]", "a[[b]]", "a[b[c]]", "a[b]c", "a[b]c[d]", "a[b][", "]", "[", "][", "a][b]"] {
+        assert failure("x=1&$key=1") == error(.Brackets, 4)
+    }
+}
+
+test "percent-encoded brackets are brackets" {
+    assert parse("a%5Bb%5D=c")? == one("a", one("b", text("c")))
+    assert parse("a%5b%5d=c")? == one("a", .List([text("c")]))
+    assert failure("a%5Bb=c") == error(.Brackets, 0)
+    // Decoded once only.
+    assert parse("a%255Bb%255D=c")? == one("a%5Bb%5D", text("c"))
+}
+
+test "brackets in a value are text" {
+    assert parse("a=[b]")? == one("a", text("[b]"))
+    assert parse("a=b=c")? == one("a", text("b=c"))
+}
+
+test "keys and values are decoded" {
+    assert parse("a+b=c+d")? == one("a b", text("c d"))
+    assert parse("a%2Bb=c%2bd")? == one("a+b", text("c+d"))
+    assert parse("%26%3D=%26%3D")? == one("&=", text("&="))
+    assert parse("%C3%A9[é]=%F0%9F%98%80")? == one("é", one("é", text("😀")))
+    assert parse("a=%00")? == one("a", text("\0"))
+}
+
+test "a broken escape or invalid UTF-8 fails" {
+    for bad in ["%", "%2", "%zz", "100%", "%C3", "%FF", "%C0%AF", "%ED%A0%80", "é%A9"] {
+        assert failure("x=1&a=$bad") == error(.Malformed, 4)
+        assert failure("x=1&$bad=a") == error(.Malformed, 4)
+        assert failure("x=1&a[$bad]") == error(.Malformed, 4)
+    }
+}
+
+test "a key without a value is empty text" {
+    assert parse("a")? == one("a", text(""))
+    assert parse("a=")? == one("a", text(""))
+    assert parse("a[]&a[]=")? == one("a", .List([text(""), text("")]))
+}
+
+test "the first name can be empty" {
+    assert parse("=1")? == one("", text("1"))
+    assert parse("=")? == one("", text(""))
+    assert parse("[a]=1")? == one("", one("a", text("1")))
+    assert parse("[]=1")? == one("", .List([text("1")]))
+}
+
+test "empty parameters are skipped" {
+    for query in ["", "&", "&&&"] {
+        assert parse(query)? == .Object([])
+    }
+    assert parse("&a=1&&b=2&")? == .Object([("a", text("1")), ("b", text("2"))])
+}
+
+test "flat queries read as in std.url and http" {
+    for query in ["a=1&b=2", "&a&b=&=c", "a+b=%2B+%26", "a==b", "é=%C3%A9", "?a=1"] {
+        let fields: Vec<(str, Value)> = []
+        let at: u64 = 0
+        while (try std.url.next_param(query, mut at)).ok() is .Some(param) {
+            fields.push((param.key.clone(), text(param.value)))
+        }
+        assert parse(query)? == .Object(move fields)
+    }
+}
+
+test "nesting is limited" {
+    assert format(parse("a[b][c][d][e][f]=1")?)? == "a[b][c][d][e][f]=1"
+    assert failure("x=1&a[b][c][d][e][f][g]=1") == error(.TooDeep, 4)
+    assert failure("a[][][][][][]=1") == error(.TooDeep, 0)
+    assert failure("a[b]=1", max_depth: 0) == error(.TooDeep, 0)
+    assert parse("a=1", max_depth: 0)? == one("a", text("1"))
+    assert format(parse("a[b][c][d][e][f][g]=1", max_depth: 6)?)? == "a[b][c][d][e][f][g]=1"
+}
+
+test "a very deep key does not overflow the stack" {
+    let query = "a"
+    for _ in 0..100_000 { query.push("[b]") }
+    assert failure(query) == error(.TooDeep, 0)
+    assert parse(query, max_depth: 100_000)?.get_view("a").is_some()
+}
+
+test "the number of parameters is limited" {
+    let query = ""
+    for i in 0..1000 { query.push("&&a$i") }
+    assert parse(query)?.get_view("a999").is_some()
+    let end = query.len()
+    query.push("&b&c")
+    assert failure(query) == error(.TooManyParams, end + 1)
+    assert parse(query, max_params: 1002)?.get_view("c").is_some()
+    assert failure("a", max_params: 0) == error(.TooManyParams, 0)
+    assert parse("&", max_params: 0)? == .Object([])
+}
+
+test "the highest array index is limited" {
+    assert failure("a[1000]=x") == error(.IndexTooLarge, 0)
+    assert failure("a[999]=x") == error(.Gap, 0)
+    assert failure("x=1&a[999999999]=x") == error(.IndexTooLarge, 4)
+    assert failure("a[18446744073709551616]=x", max_index: std.u64.MAX) == error(.IndexTooLarge, 0)
+    // The array is not allocated before the gap is found.
+    assert failure("a[18446744073709551615]=x", max_index: std.u64.MAX) == error(.Gap, 0)
+    assert parse("a[0]=x&a[1]=y", max_index: 1)?.get_view("a").is_some()
+    assert failure("a[0]=x&a[1]=y", max_index: 0) == error(.IndexTooLarge, 7)
+    // The limit is the same for both notations.
+    assert parse("a[]=x&a[]=y", max_index: 1)?.get_view("a").is_some()
+    assert failure("a[]=x&a[]=y&a[]=z", max_index: 1) == error(.IndexTooLarge, 12)
+}
+
+// A linear search for each key goes over the timeout.
+@timeout(ms: 20_000)
+test "many keys stay fast" {
+    let query = "a[k0]="
+    for i in 1..100_000 { query.push("&a[k$i]=") }
+    let tree = parse(query, max_params: 100_000)?
+    assert format(tree)? == query
+}
+
+test "get_view finds a name and as_str reads text" {
+    let tree = parse("a[b]=c&d[]=e")?
+    assert tree.as_str().is_none()
+    let .Some(a) = tree.get_view("a") else { assert false; return }
+    let .Some(b) = a.get_view("b") else { assert false; return }
+    assert b.as_str() == .Some("c")
+    assert b.get_view("b").is_none()
+    assert a.get_view("c").is_none()
+    let .Some(d) = tree.get_view("d") else { assert false; return }
+    assert d.as_str().is_none()
+    assert d.get_view("0").is_none()
+}
+
+test "format picks one notation for each array" {
+    assert format(one("ids", .List([text("1"), text("2")])))? == "ids[]=1&ids[]=2"
+    assert format(one("a", .List([one("b", text("1")), text("2")])))? == "a[0][b]=1&a[1]=2"
+    assert format(one("a", .List([.List([text("1")]), .List([text("2")])])))? == "a[0][]=1&a[1][]=2"
+    assert format(parse("b[y]=1&b[x]=2&a")?)? == "b[y]=1&b[x]=2&a="
+    assert format(.Object([]))? == ""
+}
+
+test "format encodes names and values" {
+    let tree = one("a b&", one("c=é", text("+ %[]")))
+    assert format(tree)? == "a%20b%26[c%3D%C3%A9]=%2B%20%25%5B%5D"
+    assert parse(format(tree)?)? == tree
+}
+
+test "a tree that a query can't express fails" {
+    assert unwritable(text("a")) == format_error(.NotObject, "")
+    assert unwritable(.List([text("a")])) == format_error(.NotObject, "")
+    assert unwritable(one("a", .List([]))) == format_error(.Empty, "a")
+    assert unwritable(one("a", one("b", .Object([])))) == format_error(.Empty, "a[b]")
+    assert unwritable(one("a", .List([.List([])]))) == format_error(.Empty, "a[0]")
+    assert unwritable(one("a[b", text(""))) == format_error(.Name, "a%5Bb")
+    assert unwritable(one("a", one("b]", text("")))) == format_error(.Name, "a[b%5D]")
+    assert unwritable(one("a", one("", text("")))) == format_error(.Name, "a[]")
+    assert unwritable(one("a", one("01", text("")))) == format_error(.Name, "a[01]")
+    assert unwritable(.Object([("a", text("1")), ("a", text("2"))])) == format_error(.Duplicate, "a")
+    assert unwritable(one("x", .Object([("a", text("1")), ("a", text("2"))]))) == format_error(.Duplicate, "x[a]")
+}
+
+const SPECIAL: [str; 16] = ["&", "=", "+", "%", " ", "#", "?", "0", "1", "a", "b", "%5B", "%5D", "\0", "é", "😀"]
+
+/// Text with many of the characters that have a meaning in a query.
+priv fn draw_text(mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(4) {
+        if t.pick(4) == 3 { out.push(t.utf8(1)) } else { out.push(SPECIAL[t.pick(SPECIAL.len())]) }
+    }
+    out
+}
+
+/// An `Object` that a query can express. Only the top one can be empty.
+priv fn draw_object(mut t: std.Tape, depth: u64) -> Value {
+    let fields: Vec<(str, Value)> = []
+    let seen: Set<str> = Set.new()
+    let count = if depth == 0 { t.pick(5) } else { 1 + t.pick(3) }
+    for _ in 0..count {
+        let name = draw_text(mut t).replace("[", "").replace("]", "")
+        if depth > 0 && (name.is_empty() || is_digits(name)) { name.push("n") }
+        if seen.insert(name.clone()) { fields.push((name, draw_value(mut t, depth + 1))) }
+    }
+    .Object(move fields)
+}
+
+priv fn draw_value(mut t: std.Tape, depth: u64) -> Value {
+    let kind = if depth > 5 { 0 } else { t.pick(4) }
+    if kind == 3 { return draw_object(mut t, depth) }
+    if kind != 2 { return .Str(draw_text(mut t)) }
+    let items: Vec<Value> = []
+    for _ in 0..1 + t.pick(3) { items.push(draw_value(mut t, depth + 1)) }
+    .List(move items)
+}
+
+/// True if the tree can be written and reads back as an equal tree.
+priv fn round_trips(tree: Value) -> bool {
+    let query = format(tree) catch { FormatError { .. } => return false }
+    let again = parse(query) catch { ParseError { .. } => return false }
+    again == tree
+}
+
+test "a tree reads back as it was written" {
+    verify.property(seed: 1, trials: 2000) { mut t =>
+        let tree = draw_object(mut t, 0)
+        t.show("tree", tree)
+        round_trips(tree)
+    }
+}
+
+const PIECES: [str; 14] = ["a", "b", "[", "]", "[]", "[0]", "[1]", "[a]", "&", "&", "=", "%5B", "%", "+"]
+
+test "a query that parses can be written and read back" {
+    let parsed: u64 = 0
+    for seed in 1..=20_000 {
+        let t = std.tape.fresh(seed)
+        let query = ""
+        for _ in 0..t.pick(14) { query.push(PIECES[t.pick(PIECES.len())]) }
+        if (try parse(query)).ok() is .Some(tree) {
+            parsed += 1
+            if !round_trips(tree) { std.test.fail_msg(query) }
+        }
+    }
+    assert parsed > 2000
+}
