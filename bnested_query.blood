@@ -145,35 +145,41 @@ priv enum Shape {
     Appended,
 }
 
-/// A bracket part of a key. A name is a range of bytes in the key.
+/// A range of bytes in the text of the query.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// What a bracket part of a key is.
 @derive(Copy)
 priv enum Part {
-    Name { from: u64, to: u64 },
+    Name,
     Index(u64),
+    /// Digits that do not fit in a `u64`.
+    Huge,
     Append,
 }
 
-/// One value while the query is read. Every node comes after its parent in the `Vec`.
+/// One value while the query is read. Every node comes after its parent in the `Vec`. It has only ranges
+/// of the text, so that each text is copied once, to its place in the result.
 priv struct Node {
     shape: Shape,
-    at: u64,
-    name: str = "",
+    /// The name. For an item of an array, where its parameter starts.
+    from: u64,
+    /// The length of the name. 0 for an item of an array.
+    len: u64,
     /// The index in an array, or the `mark` of the name.
-    index: u64 = 0,
-    value: Value = .Str(""),
-    /// The number of children. For a text, how many values came after the first.
+    mark: u64,
+    /// The next child of the same parent. 0 is none.
+    next: u64 = 0,
+    /// The number of children. A text has children if it is there more than once with `.List`.
     count: u64 = 0,
-    /// The newest child, and the next older child of the same parent. 0 is none.
+    /// The first and the last child. For a text without children, the range of its value.
+    first: u64 = 0,
     last: u64 = 0,
-    prev: u64 = 0,
-}
-
-/// Finds a child by its parent and its name or index.
-@derive(Eq, Ord)
-priv struct ChildKey {
-    parent: u64,
-    index: u64,
-    name: str,
+    /// One bit for the `mark` of each child. If the bit of a name is not set, the name is new.
+    seen: u64 = 0,
+    /// The value has escapes. They are decoded when it is copied to the result.
+    raw: bool = false,
 }
 
 /// Up to this many names are compared one by one, which is faster than a map or a sort. With more
@@ -192,29 +198,293 @@ priv const FEW: u64 = 32
 ///
 /// Fails with `ParseError` for a query that breaks these rules or goes over a limit in `options`.
 pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
-    // Room for a typical query, but never much memory for a long one.
-    let nodes: Vec<Node> = Vec.with_capacity(4 + std.num.min(query.len() / 12, 64))
-    nodes.push(Node { shape: .Names, at: 0 })
-    // Not a `Map`: its hash has no secret key, so names chosen by an attacker can make it slow.
-    let ids: std.BTreeMap<ChildKey, u64> = std.BTreeMap.new()
-    let parts: Vec<Part> = []
-    let params: u64 = 0
+    match look(query) {
+        .Flat(params) => {
+            if read_flat(query, params, options)? is .Some(tree) { return tree }
+        }
+        .Nested => {},
+        .Encoded => return read_encoded(query, options)?,
+    }
+    read(query, options) catch { error => fail first_error(query, error) }
+}
+
+/// The best way to read a query.
+@derive(Copy)
+priv enum Way {
+    /// No brackets, and no more than this many parameters, which is at most `FLAT`.
+    Flat(u64),
+    /// Any other query.
+    Nested,
+    /// The first brackets are `%5B` or `%5D`.
+    Encoded,
+}
+
+/// The most parameters of a flat query for which a repeated name is searched one by one.
+priv const FLAT: u64 = 64
+
+/// Looks at a query until it is clear how to read it.
+priv fn look(bytes: [u8]) -> Way {
+    let params: u64 = 1
+    let at: u64 = 0
+    while at < bytes.len() {
+        let block = std.simd.u8x64.load_tail(bytes, at, 0)
+        if ((block == '[') | (block == ']')).bitmask() != 0 { return .Nested }
+        // A '%' before a '5'. The last byte of the block can be one too.
+        let escapes = (block == '%').bitmask() & ((block == '5').bitmask() >> 1 | 1 << 63)
+        while escapes != 0 {
+            if is_bracket(bytes, at + escapes.trailing_zeros()) { return .Encoded }
+            escapes = escapes & (escapes - 1)
+        }
+        params += (block == '&').bitmask().popcount()
+        at += 64
+    }
+    if params <= FLAT { .Flat(params) } else { .Nested }
+}
+
+/// Reads a query with `%5B` or `%5D` in a key, as browsers write them. It is faster to replace all of them
+/// first. In a value they mean the same.
+@inline(never)
+priv fn read_encoded(query: str, options: Options) -> Value fails { ParseError } {
+    let bytes: [u8] = query
+    let out: Vec<u8> = Vec.zeroed_u8(bytes.len() + 16)
+    let len: u64 = 0
+    let from: u64 = 0
+    let scan = Scan.at(bytes, 0)
+    loop {
+        let at = scan.next(bytes)
+        if at < bytes.len() && !is_bracket(bytes, at) { continue }
+        if at - from <= 16 && from + 16 <= bytes.len() {
+            std.simd.u8x16.store(std.simd.u8x16.load(bytes, from), mut out, len)
+        } else {
+            out.copy_from_slice(len, bytes, from, at - from)
+        }
+        len += at - from
+        if at == bytes.len() { break }
+        out[len] = if bytes[at + 2] | 0x20 == 'b' { '[' } else { ']' }
+        len += 1
+        from = at + 3
+    }
+    out.truncate(len)
+    let plain = out.into_str() ?? ""
+    read(plain, options) catch {
+        found => {
+            let error = first_error(plain, found)
+            // The same place in the query.
+            let at: u64 = 0
+            for _ in 0..error.at { at += if is_bracket(bytes, at) { 3 } else { 1 } }
+            fail ParseError { kind: error.kind, at }
+        }
+    }
+}
+
+/// Whether `%5B` or `%5D` is at `at`.
+priv fn is_bracket(bytes: [u8], at: u64) -> bool {
+    if bytes[at] != '%' || bytes.len() - at < 3 || bytes[at + 1] != '5' { return false }
+    let last = bytes[at + 2] | 0x20
+    last == 'b' || last == 'd'
+}
+
+/// Values are decoded last, but a mistake in one of them comes before a mistake in a later parameter.
+@cold
+priv fn first_error(query: str, error: ParseError) -> ParseError {
+    let bytes: [u8] = query
+    if std.bytes.find_byte(bytes, 0, bytes.len(), '%') == bytes.len() { return error }
+    // The parameters that count. A gap is found after all of them.
+    let end = match error.kind {
+        .Gap | .Malformed => query.len(),
+        .TooManyParams { .. } => error.at,
+        _ => error.at + 1,
+    }
     let next: u64 = 0
-    while true {
-        // `next_param` skips empty parameters too, but the errors need the start of the parameter.
+    loop {
         let at = query.skip_bytes(next, { b => b == '&' })
-        if at == query.len() { break }
+        if at >= end { return error }
         next = at
+        let _ = std.url.next_param(query, mut next) catch {
+            std.NotFound {} => return error
+            std.Malformed { .. } => return ParseError { kind: .Malformed, at }
+        }
+    }
+}
+
+/// Reads any query.
+priv fn read(query: str, options: Options) -> Value fails { ParseError } {
+    let bytes: [u8] = query
+    let scan = Scan.at(bytes, 0)
+    // Room for a typical query, but never much memory for a long one.
+    let nodes: Vec<Node> = Vec.with_capacity(4 + std.num.min(bytes.len() / 12, 52))
+    nodes.push(Node { shape: .Names, from: 0, len: 0, mark: 0 })
+    let ids = Table { slots: [], used: 0, rest: std.BTreeMap.new() }
+    // A copy of the query and after it all decoded names. Empty until there is one.
+    let names = ""
+    let recent = Recent { from: 0, len: 0, node: 0 }
+    let params: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '&' {
+            let _ = scan.next(bytes)
+            at += 1
+            continue
+        }
         if params >= options.max_params { fail ParseError { kind: .TooManyParams { max_params: options.max_params }, at } }
         params += 1
-        let param = std.url.next_param(query, mut next) catch {
-            std.NotFound {} => break
-            std.Malformed { .. } => fail ParseError { kind: .Malformed, at }
+        let start = scan
+
+        // The fast way, for a key that only needs one new node: the key has no brackets, or it is in the
+        // same container as the one before.
+        let parent: u64 = 0
+        let from = at
+        let to: u64 = 0
+        let p: u64 = 0
+        let part: Part = .Name
+        let easy = true
+        if recent.len > 0 && recent.len < bytes.len() - at && bytes[at + recent.len] == '[' && same_bytes(bytes, at, recent.from, recent.len) {
+            parent = recent.node
+            from = at + recent.len + 1
+            scan.skip_to(bytes, from)
+            to = scan.next(bytes)
+            p = scan.next(bytes)
+            easy = p == to + 1 && bytes[to] == ']'
+            if easy { part = part_of(bytes[from..to]) }
+        } else {
+            to = scan.next(bytes)
+            p = to
         }
-        let first = split_key(param.key, mut parts, at, options)?
-        add(mut nodes, mut ids, param.key, first, parts, param.value, at, options)?
+        let value = Span { from: p, to: p }
+        let raw = false
+        if p < bytes.len() && bytes[p] == '=' {
+            value = read_value(bytes, mut scan, p + 1, mut raw)
+        } else if p < bytes.len() && bytes[p] != '&' { easy = false }
+        let next = value.to + 1
+        if easy {
+            let child = match part {
+                .Name => Node { shape: .Text, from, len: to - from, mark: mark(bytes[from..to]) },
+                .Index(n) => Node { shape: .Text, from: at, len: 0, mark: n },
+                .Huge | .Append => Node { shape: .Text, from: at, len: 0, mark: nodes[parent].count },
+            }
+            let text: view str = if names.is_empty() { query } else { names }
+            let fits = match part {
+                .Name => nodes[parent].shape == .Names,
+                .Index(n) => nodes[parent].shape == .Indexes && n <= options.max_index,
+                .Append => nodes[parent].shape == .Appended && child.mark <= options.max_index,
+                .Huge => false,
+            }
+            let old = if !fits || part is .Append { 0 } else { find(nodes, mut ids, text, child, parent) }
+            if old != 0 && nodes[old].shape == .Text {
+                repeat(mut nodes, old, query, value, raw, at, options)?
+                at = next
+                continue
+            }
+            if fits && old == 0 {
+                child.first = value.from
+                child.last = value.to
+                child.raw = raw
+                let _ = add_node(mut nodes, child, parent)
+                if nodes[parent].count == FEW + 1 && !(part is .Append) {
+                    remember(nodes, mut ids, text, parent)
+                }
+                at = next
+                continue
+            }
+        }
+
+        scan = start
+        at = read_param(query, mut scan, mut nodes, mut ids, mut names, mut recent, at, options)?
     }
-    build(move nodes)?
+    let text: view str = if names.is_empty() { query } else { names }
+    make(nodes, query, text, 0, SHALLOW)?
+}
+
+/// Reads the parameter at `at`, and returns where the next one starts.
+@inline(never)
+priv fn read_param(
+    query: str, mut scan: Scan, mut nodes: Vec<Node>, mut ids: Table, mut names: str, mut recent: Recent, at: u64, options: Options,
+) -> u64 fails { ParseError } {
+    let bytes: [u8] = query
+    let start = scan
+    let p = scan.next(bytes)
+    let escaped = false
+    while p < bytes.len() && bytes[p] != '=' && bytes[p] != '&' {
+        if bytes[p] == '%' || bytes[p] == '+' { escaped = true }
+        p = scan.next(bytes)
+    }
+    let key = Span { from: at, to: p }
+    let value = Span { from: p, to: p }
+    let raw = false
+    if p < bytes.len() && bytes[p] == '=' { value = read_value(bytes, mut scan, p + 1, mut raw) }
+    if escaped {
+        let name = decode(query[key.from..key.to], at)?
+        if names.is_empty() { names = query.clone() }
+        let from = names.len()
+        names.push(name)
+        key = Span { from, to: names.len() }
+        start = Scan.from(names, from)
+    }
+    let text: view str = if names.is_empty() { query } else { names }
+    add(mut nodes, mut ids, mut recent, query, text, start, key, value, raw, at, options)?
+    if escaped { recent.len = 0 }
+    value.to + 1
+}
+
+/// Reads a query without brackets and with at most `FLAT` parameters straight into the result. Returns
+/// `.None` if a key is there twice and `options` allow it.
+priv fn read_flat(query: str, params: u64, options: Options) -> Option<Value> fails { ParseError } {
+    let bytes: [u8] = query
+    let fields: Vec<(str, Value)> = Vec.with_capacity(params)
+    let seen: u64 = 0
+    let scan = Scan.at(bytes, 0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] == '&' {
+            let _ = scan.next(bytes)
+            at += 1
+            continue
+        }
+        if fields.len() >= options.max_params { fail ParseError { kind: .TooManyParams { max_params: options.max_params }, at } }
+        let raw = false
+        let p = scan.next(bytes)
+        while p < bytes.len() && (bytes[p] == '%' || bytes[p] == '+') {
+            raw = true
+            p = scan.next(bytes)
+        }
+        let decoded = if raw { decode(query[at..p], at)? } else { "" }
+        let name: view str = if raw { decoded } else { query[at..p] }
+        let value = Span { from: p, to: p }
+        let raw_value = false
+        if p < bytes.len() && bytes[p] == '=' { value = read_value(bytes, mut scan, p + 1, mut raw_value) }
+        let text = if raw_value { decode(query[value.from..value.to], at)? } else { query[value.from..value.to].clone() }
+        let bit = seen_bit(mark(name))
+        if seen & bit != 0 {
+            for i in 0..fields.len() {
+                if fields[i].0 == name {
+                    if options.repeated == .Fail { fail ParseError { kind: .Duplicate, at } }
+                    return .None
+                }
+            }
+        }
+        seen = seen | bit
+        fields.push((name.to_owned(), .Str(text)))
+        at = value.to + 1
+    }
+    .Some(.Object(fields))
+}
+
+/// The value from `from` to the next `&` or the end. Sets `raw` if there is something to decode.
+@inline(always)
+priv fn read_value(bytes: [u8], mut scan: Scan, from: u64, mut raw: bool) -> Span {
+    let to = scan.next(bytes)
+    while to < bytes.len() && bytes[to] != '&' {
+        if bytes[to] == '%' || bytes[to] == '+' {
+            raw = true
+            if scan.mask == 0 {
+                // A long value: goes to its end, not to each escape.
+                to = std.bytes.find_byte(bytes, to, bytes.len(), '&')
+                scan.skip_to(bytes, to)
+            }
+        }
+        to = scan.next(bytes)
+    }
+    Span { from, to }
 }
 
 /// Writes a tree as a query, without a leading `?`. `parse` turns the result into an equal tree, if
@@ -226,202 +496,616 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
 /// Fails with `FormatError` for a tree that a query can't express.
 pub fn format(tree: Value) -> str fails { FormatError } {
     let .Object(fields) = tree else { fail FormatError { kind: .NotObject, key: "" } }
+    if fields.is_empty() { return "" }
+    if fields.len() == 1 && fields[0].1 is .Str(text) && !has_bracket(fields[0].0) {
+        // One short parameter fits into a `str` without an allocation.
+        let out = ""
+        std.url.encode_component(mut out, fields[0].0)
+        out.push("=")
+        std.url.encode_component(mut out, text)
+        return out
+    }
+    // Most often this is room for the whole query. Bytes after `at` are not written yet.
+    let size = fields_size(0, fields)
+    size += std.num.min(size / 4, 256) + SPARE * 3
+    let out: Vec<u8> = []
+    if size < 4000 {
+        // Faster than `zeroed_u8`, but only for a small size.
+        out.reserve(size)
+        out.resize_u8(size, 0)
+    } else { out = Vec.zeroed_u8(size) }
+    let at: u64 = 0
+    write_fields(mut out, mut at, true, 0, fields)?
+    out.truncate(at)
+    out.into_str() ?? ""
+}
+
+/// Finds each `&`, `=`, `[`, `]`, `%` and `+` in a text, one after the other. `mask` has a bit for each of
+/// the 64 bytes from `start`, so text between them costs almost nothing.
+@derive(Copy)
+priv struct Scan {
+    start: u64,
+    mask: u64,
+}
+
+/// Bits for the low and the high half of a byte. It is one of the six if they have a bit in common.
+priv const LOW: [u8; 64] = std.bytes.repeat_lut16_to_64([0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 5, 0, 6, 0, 0])
+priv const HIGH: [u8; 64] = std.bytes.repeat_lut16_to_64([0, 0, 1, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+
+/// Starts at a multiple of 64.
+@inline(never)
+priv fn Scan.at(bytes: [u8], start: u64) -> Scan { Scan { start, mask: special(bytes, start) } }
+
+@inline
+priv fn special(bytes: [u8], at: u64) -> u64 {
+    let v = std.simd.u8x64.load_tail(bytes, at, 0)
+    let low = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(LOW), v & 15)
+    let high = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(HIGH), v >> 4)
+    ((low & high) != 0).bitmask()
+}
+
+/// Where the next one is, or the length of the text.
+@inline(always)
+priv fn Scan.next(mut scan: Scan, bytes: [u8]) -> u64 {
+    if scan.mask == 0 {
+        scan = scan.refill(bytes)
+        if scan.mask == 0 { return bytes.len() }
+    }
+    let at = scan.start + scan.mask.trailing_zeros()
+    scan.mask = scan.mask & (scan.mask - 1)
+    at
+}
+
+/// Goes to the next block with a hit, if there is one.
+@inline(never)
+priv fn Scan.refill(scan: Scan, bytes: [u8]) -> Scan {
+    let start = scan.start
+    let mask: u64 = 0
+    while mask == 0 && bytes.len() - start > 64 {
+        start += 64
+        mask = special(bytes, start)
+    }
+    Scan { start, mask }
+}
+
+/// Starts at any place.
+priv fn Scan.from(bytes: [u8], at: u64) -> Scan {
+    let scan = Scan.at(bytes, at - at % 64)
+    scan.skip_to(bytes, at)
+    scan
+}
+
+/// Goes on at `at`, which is not in a block before this one.
+@inline(always)
+priv fn Scan.skip_to(mut scan: Scan, bytes: [u8], at: u64) {
+    if at - scan.start >= 64 { scan = Scan.at(bytes, at - at % 64) }
+    scan.mask = scan.mask >> (at - scan.start) << (at - scan.start)
+}
+
+/// The container that the last parameter was put into, and its key in the query. If the key has a `[]`,
+/// it is the container before that. The next parameter often goes to the same one.
+@derive(Copy)
+priv struct Recent {
+    from: u64,
+    len: u64,
+    node: u64,
+}
+
+@inline(always)
+priv fn same_bytes(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
+    if a + len > bytes.len() || b + len > bytes.len() { return false }
+    if len >= 8 {
+        if std.bytes.load_u64_le(bytes, a) != std.bytes.load_u64_le(bytes, b) { return false }
+        if len <= 16 { return std.bytes.load_u64_le(bytes, a + len - 8) == std.bytes.load_u64_le(bytes, b + len - 8) }
+        return std.bytes.eq(bytes[a..a + len], bytes[b..b + len])
+    }
+    for i in 0..len {
+        if bytes[a + i] != bytes[b + i] { return false }
+    }
+    true
+}
+
+/// Decodes the escapes in a name or a value.
+priv fn decode(text: str, at: u64) -> str fails { ParseError } {
+    let bytes: [u8] = text
+    if bytes.len() <= 64 {
+        // `std.url` is made for longer text.
+        let out = [0u8; 64]
+        let len: u64 = 0
+        let i: u64 = 0
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == '%' {
+                if bytes.len() - i < 3 { fail ParseError { kind: .Malformed, at } }
+                let n = HEX[bytes[i + 1]].to_u64() << 4 | HEX[bytes[i + 2]].to_u64()
+                if n > 255 { fail ParseError { kind: .Malformed, at } }
+                out[len] = n.to_u8()
+                i += 3
+            } else {
+                out[len] = if b == '+' { ' ' } else { b }
+                i += 1
+            }
+            len += 1
+        }
+        return std.text.from_utf8_slice(out[0..len]) ?? fail ParseError { kind: .Malformed, at }
+    }
     let out = ""
-    write_fields(mut out, true, 0, fields)?
+    std.url.decode_component(text, mut out) catch { std.Malformed { .. } => fail ParseError { kind: .Malformed, at } }
     out
 }
 
-/// Where the next bracket is, or the end. A plain loop, because names are short.
-priv fn next_bracket(bytes: [u8], from: u64) -> u64 {
-    let i = from
-    while i < bytes.len() && bytes[i] != '[' && bytes[i] != ']' { i += 1 }
-    i
+/// The value of each hex digit, and 255 for all other bytes.
+priv const HEX: [u8; 256] = hex_table()
+
+priv fn hex_table() -> [u8; 256] {
+    let table = [255u8; 256]
+    let digits: [u8] = "0123456789abcdef"
+    for i in 0..digits.len() {
+        table[digits[i]] = i.to_u8()
+        table[std.text.ascii_upper(digits[i])] = i.to_u8()
+    }
+    table
 }
 
-/// Writes the bracket parts of a key to `parts`. Returns the length of the name before them.
-priv fn split_key(key: str, mut parts: Vec<Part>, at: u64, options: Options) -> u64 fails { ParseError } {
-    let bytes: [u8] = key
-    let end = bytes.len()
-    let open = next_bracket(bytes, 0)
-    let first = open
-    parts.clear()
-    while open < end {
-        if bytes[open] != '[' { fail ParseError { kind: .Brackets, at } }
-        let from = open + 1
-        let close = next_bracket(bytes, from)
-        if close == end || bytes[close] == '[' { fail ParseError { kind: .Brackets, at } }
-        if parts.len() >= options.max_depth { fail ParseError { kind: .TooDeep { max_depth: options.max_depth }, at } }
-        let name: view str = key[from..close]
-        if name.is_empty() {
-            parts.push(.Append)
-        } else if is_digits(name) {
-            let index = std.num.parse_u64(name) catch {
-                std.Malformed { .. } | std.Overflow { .. } => fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at }
-            }
-            if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
-            parts.push(.Index(index))
-        } else {
-            parts.push(.Name { from, to: close })
-        }
-        open = close + 1
+@inline(always)
+priv fn part_of(name: [u8]) -> Part {
+    if name.len() == 0 { return .Append }
+    // Most names start with a letter.
+    if !std.text.is_ascii_digit(name[0]) { return .Name }
+    number(name)
+}
+
+priv fn number(name: [u8]) -> Part {
+    let n: u64 = 0
+    let huge = false
+    for i in 0..name.len() {
+        let digit = (name[i].wrapping_sub('0')).to_u64()
+        if digit > 9 { return .Name }
+        if n > (std.u64.MAX - digit) / 10 { huge = true } else { n = n * 10 + digit }
     }
-    first
+    if huge { .Huge } else { .Index(n) }
+}
+
+/// The next bracket of a key that ends at `end`, or `end`.
+@inline(always)
+priv fn next_bracket(bytes: [u8], mut scan: Scan, end: u64) -> u64 {
+    let p = scan.next(bytes)
+    // A decoded name can have the other bytes too.
+    while p < end && bytes[p] != '[' && bytes[p] != ']' { p = scan.next(bytes) }
+    std.num.min(p, end)
+}
+
+/// The next part of a key, which opens at `open`, and where it ends. Fails if its brackets are not right,
+/// or if it goes over a limit.
+@inline(always)
+priv fn next_part(bytes: [u8], mut scan: Scan, open: u64, end: u64, count: u64, at: u64, options: Options) -> (Part, u64) fails { ParseError } {
+    if bytes[open] != '[' { fail ParseError { kind: .Brackets, at } }
+    let close = next_bracket(bytes, mut scan, end)
+    if close == end || bytes[close] == '[' { fail ParseError { kind: .Brackets, at } }
+    if count >= options.max_depth { fail ParseError { kind: .TooDeep { max_depth: options.max_depth }, at } }
+    let part = part_of(bytes[open + 1..close])
+    if (part is .Index(n) && n > options.max_index) || part is .Huge { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
+    (part, close)
+}
+
+/// The error for a key that does not fit the ones before it. A mistake in the rest of the key comes first.
+@cold
+priv fn misfit(kind: ParseError.Kind, bytes: [u8], move scan: Scan, from: u64, end: u64, before: u64, at: u64, options: Options) -> ParseError {
+    try {
+        let open = from
+        let count = before
+        while open < end {
+            let (_, close) = next_part(bytes, mut scan, open, end, count, at, options)?
+            count += 1
+            open = next_open(bytes, mut scan, close, end, at)?
+        }
+    } catch { error => return error }
+    ParseError { kind, at }
+}
+
+/// Where the part after the one that ends at `close` opens, or the end of the key.
+@inline(always)
+priv fn next_open(bytes: [u8], mut scan: Scan, close: u64, end: u64, at: u64) -> u64 fails { ParseError } {
+    let open = next_bracket(bytes, mut scan, end)
+    if open != close + 1 { fail ParseError { kind: .Brackets, at } }
+    open
 }
 
 priv fn is_digits(name: str) -> bool {
     !name.is_empty() && name.skip_bytes(0, { b => std.text.is_ascii_digit(b) }) == name.len()
 }
 
-/// A number for a name, so that a search compares few names in full. Different names can have the same
-/// one. It uses the end of a long name, because numbered names differ there.
-priv fn mark(name: str) -> u64 {
-    let bytes: [u8] = name
-    let end = bytes.len()
-    if end >= 8 { return std.bytes.load_u64_be(bytes, end - 8) }
-    if end >= 4 { return std.bytes.load_u32_be(bytes, 0).to_u64() << 32 | std.bytes.load_u32_be(bytes, end - 4).to_u64() }
-    if end == 0 { return 0 }
-    bytes[0].to_u64() << 16 | bytes[end / 2].to_u64() << 8 | bytes[end - 1].to_u64()
+/// A number for a name, so that a search compares few names in full. Names of the same length up to 8
+/// have the same one only if they are equal. Of a very long name it uses only the start and the end.
+@inline(always)
+@overflow(wrap)
+priv fn mark(name: [u8]) -> u64 {
+    let len = name.len()
+    if len > 8 { return long_mark(name) }
+    if len == 8 { return std.bytes.load_u64_le(name, 0) }
+    if len >= 4 { return std.bytes.load_u32_le(name, 0).to_u64() << 32 | std.bytes.load_u32_le(name, len - 4).to_u64() }
+    if len == 0 { return 0 }
+    name[0].to_u64() << 16 | name[len / 2].to_u64() << 8 | name[len - 1].to_u64()
 }
 
-/// Adds the nodes that a key needs, and the value at the end of them. `first` is the length of the name
-/// before `parts`.
+@overflow(wrap)
+priv fn long_mark(name: [u8]) -> u64 {
+    let end = name.len() - 8
+    let hash = name.len()
+    let at: u64 = 0
+    while at < end {
+        hash = mix(hash ^ std.bytes.load_u64_le(name, at))
+        at += 8
+        if at == 64 && end > 128 { at = end - 64 }
+    }
+    mix(hash ^ std.bytes.load_u64_le(name, end))
+}
+
+/// Mixes the bits of a number for a hash table.
+@inline(always)
+@overflow(wrap)
+priv fn mix(n: u64) -> u64 {
+    let product = n * 0x9e37_79b9_7f4a_7c15
+    product ^ product >> 32
+}
+
+/// The bit of a `mark` in `Node.seen`.
+@inline(always)
+priv fn seen_bit(mark: u64) -> u64 { 1 << (mix(mark) >> 58) }
+
+/// Adds the nodes that a key needs, and the value at the end of them. `scan` is before the key.
 priv fn add(
-    mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, key: str, first: u64, parts: Vec<Part>, move text: str, at: u64, options: Options,
+    mut nodes: Vec<Node>, mut ids: Table, mut recent: Recent, query: str, text: str, move scan: Scan, key: Span, value: Span, raw: bool, at: u64, options: Options,
 ) fails { ParseError } {
+    let bytes: [u8] = text
+    let end = key.to
     let parent: u64 = 0
-    let part: Part = .Name { from: 0, to: first }
-    for i in 0..=parts.len() {
-        let shape: Shape = if i == parts.len() { .Text } else {
-            match parts[i] {
-                .Name { .. } => .Names,
-                .Index(_) => .Indexes,
+    let part: Part = .Name
+    let from = key.from
+    let to = next_bracket(bytes, mut scan, end)
+    let open = to
+    recent = Recent { from: key.from, len: 0, node: 0 }
+    let plain = true
+    let count: u64 = 0
+    while true {
+        let after: Part = .Append
+        let close = end
+        let shape: Shape = .Text
+        if open < end {
+            let (kind, to) = next_part(bytes, mut scan, open, end, count, at, options)?
+            after = kind
+            close = to
+            count += 1
+            shape = match after {
+                .Name => .Names,
+                .Index(_) | .Huge => .Indexes,
                 .Append => .Appended,
             }
         }
-        let (from, to, index): (u64, u64, u64) = match part {
-            .Name { from, to } => (from, to, mark(key[from..to])),
-            .Index(n) => (0, 0, n),
-            .Append => (0, 0, nodes[parent].count),
+        let next = if close < end { next_open(bytes, mut scan, close, end, at)? } else { end }
+        let child = match part {
+            .Name => Node { shape, from, len: to - from, mark: mark(bytes[from..to]) },
+            .Index(n) => Node { shape, from: at, len: 0, mark: n },
+            .Huge | .Append => Node { shape, from: at, len: 0, mark: nodes[parent].count },
         }
-        let name: view str = key[from..to]
         let id: u64 = 0
-        if nodes[parent].shape == .Appended {
+        if part is .Append {
             // Each `[]` is a new item, so there is nothing to find.
-            if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
-        } else {
-            id = if nodes[parent].count > FEW {
-                find_many(mut ids, ChildKey { parent, index, name: name.to_owned() }, nodes.len())
-            } else {
-                find_child(nodes, parent, index, name)
+            if child.mark > options.max_index {
+                fail misfit(.IndexTooLarge { max_index: options.max_index }, bytes, scan, next, end, count, at, options)
             }
+            plain = false
+        } else {
+            id = find(nodes, mut ids, text, child, parent)
         }
         if id == 0 {
-            id = nodes.len()
-            nodes.push(Node { shape, at, name: name.to_owned(), index, prev: nodes[parent].last })
-            nodes[parent].last = id
-            nodes[parent].count += 1
-            if nodes[parent].count == FEW + 1 && nodes[parent].shape != .Appended { remember(nodes, mut ids, parent) }
             if shape == .Text {
-                nodes[id].value = .Str(text)
-                return
+                child.first = value.from
+                child.last = value.to
+                child.raw = raw
             }
+            id = add_node(mut nodes, child, parent)
+            if nodes[parent].count == FEW + 1 && !(part is .Append) { remember(nodes, mut ids, text, parent) }
+            if shape == .Text { return }
         } else {
-            if nodes[id].shape != shape { fail ParseError { kind: .Conflict, at } }
-            if shape == .Text { return repeat(mut nodes[id], text, at, options)? }
+            if nodes[id].shape != shape { fail misfit(.Conflict, bytes, scan, next, end, count, at, options) }
+            if shape == .Text { return repeat(mut nodes, id, query, value, raw, at, options)? }
         }
+        if plain { recent = Recent { from: key.from, len: open - key.from, node: id } }
         parent = id
-        part = parts[i]
+        part = after
+        from = open + 1
+        to = close
+        open = next
     }
 }
 
-/// The child with this index or name, or 0. Looks at each child.
-priv fn find_child(nodes: Vec<Node>, parent: u64, index: u64, name: str) -> u64 {
-    let id = nodes[parent].last
+/// Adds a child after the others of its parent.
+@inline(always)
+priv fn add_node(mut nodes: Vec<Node>, move child: Node, parent: u64) -> u64 {
+    let id = nodes.len()
+    nodes[parent].seen = nodes[parent].seen | seen_bit(child.mark)
+    nodes.push(child)
+    let last = nodes[parent].last
+    if nodes[parent].count == 0 { nodes[parent].first = id } else { nodes[last].next = id }
+    nodes[parent].last = id
+    nodes[parent].count += 1
+    id
+}
+
+/// The child with this name or index, or 0.
+@inline(always)
+priv fn find(nodes: Vec<Node>, mut ids: Table, text: str, child: Node, parent: u64) -> u64 {
+    if nodes[parent].count > FEW { return find_many(nodes, mut ids, text, child, parent) }
+    if nodes[parent].seen & seen_bit(child.mark) == 0 { return 0 }
+    find_few(nodes, text, child, parent)
+}
+
+/// Looks at each child, but first at the newest, because parameters next to each other often share
+/// their parents.
+priv fn find_few(nodes: Vec<Node>, bytes: [u8], child: Node, parent: u64) -> u64 {
+    let last = nodes[parent].last
+    if same_node(nodes[last], child, bytes) { return last }
+    let id = nodes[parent].first
     while id != 0 {
-        if nodes[id].index == index && nodes[id].name == name { break }
-        id = nodes[id].prev
+        if same_node(nodes[id], child, bytes) { break }
+        id = nodes[id].next
     }
     id
 }
 
-/// The same for a parent whose children are in `ids`. If there is no such child, `new` is put there.
-priv fn find_many(mut ids: std.BTreeMap<ChildKey, u64>, move key: ChildKey, new: u64) -> u64 {
-    // `replace` finds and inserts in one search, but a child that is there must keep its number.
-    let again = key.clone()
-    let .Some(id) = ids.replace(move key, new) else { return 0 }
-    ids.insert(move again, id)
-    id
+@inline(always)
+priv fn same_node(a: Node, b: Node, bytes: [u8]) -> bool {
+    a.mark == b.mark && a.len == b.len && (a.len <= 8 || same_bytes(bytes, a.from, b.from, a.len))
 }
 
-/// Puts all children of a node into `ids`.
-priv fn remember(nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, parent: u64) {
-    let id = nodes[parent].last
+/// Finds the children of nodes that have many. It works like a hash map, but it looks at no more than
+/// `PROBES` places, and what does not fit is in a `BTreeMap`. So names that an attacker chooses can't
+/// make it slow, and it needs no secret key.
+priv struct Table {
+    slots: Vec<Slot>,
+    used: u64,
+    rest: std.BTreeMap<ChildKey, u64>,
+}
+
+/// The number of a node, or 0 for a free place, with its parent and its `mark`. 32 bits are enough,
+/// because more nodes than that need 300 GB.
+@derive(Copy)
+priv struct Slot { id: u32 = 0, parent: u32 = 0, mark: u64 = 0 }
+
+priv const PROBES: u64 = 16
+
+/// Finds a child by its parent and its name or index.
+@derive(Eq, Ord)
+priv struct ChildKey {
+    parent: u64,
+    index: u64,
+    name: str,
+}
+
+priv fn child_key(text: str, child: Node, parent: u64) -> ChildKey {
+    ChildKey { parent, index: child.mark, name: text[child.from..child.from + child.len].clone() }
+}
+
+/// The same as `find`, for a parent with more than `FEW` children. If there is no such child, the next
+/// new node is put into the table.
+@inline(never)
+priv fn find_many(nodes: Vec<Node>, mut ids: Table, text: str, child: Node, parent: u64) -> u64 {
+    ids.put(nodes, text, child, parent, nodes.len())
+}
+
+/// Puts all children of a node into the table.
+@inline(never)
+priv fn remember(nodes: Vec<Node>, mut ids: Table, text: str, parent: u64) {
+    if ids.slots.is_empty() { ids.slots = Vec.filled(256, Slot {}) }
+    let id = nodes[parent].first
     while id != 0 {
-        ids.insert(ChildKey { parent, index: nodes[id].index, name: nodes[id].name.clone() }, id)
-        id = nodes[id].prev
+        let _ = ids.put(nodes, text, nodes[id], parent, id)
+        id = nodes[id].next
+    }
+}
+
+/// Returns the number of the child, or puts `new` there and returns 0.
+priv fn Table.put(mut table: Table, nodes: Vec<Node>, text: str, child: Node, parent: u64, new: u64) -> u64 {
+    if table.used * 2 >= table.slots.len() { table.grow(nodes, text) }
+    let slot = table.probe(nodes, text, child, parent)
+    if slot < table.slots.len() && table.slots[slot].id != 0 { return table.slots[slot].id.to_u64() }
+    if table.rest.len() > 0 || slot == table.slots.len() {
+        let key = child_key(text, child, parent)
+        if table.rest.get_cloned(key) is .Some(id) { return id }
+        if slot == table.slots.len() {
+            table.rest.insert(key, new)
+            return 0
+        }
+    }
+    table.slots[slot] = Slot { id: new.to_u32(), parent: parent.to_u32(), mark: child.mark }
+    table.used += 1
+    0
+}
+
+/// The place of a child or, if it has none, a free place for it. If there is no free place either, the
+/// number of places.
+@inline(always)
+priv fn Table.probe(table: Table, nodes: Vec<Node>, bytes: [u8], child: Node, parent: u64) -> u64 {
+    let mask = table.slots.len() - 1
+    let slot = place(child.mark, parent) & mask
+    for step in 1..=PROBES {
+        let it = table.slots[slot]
+        if it.id == 0 || (it.mark == child.mark && it.parent.to_u64() == parent && same_node(nodes[it.id], child, bytes)) { return slot }
+        slot = (slot + step) & mask
+    }
+    table.slots.len()
+}
+
+/// The hash of a child.
+@inline(always)
+@overflow(wrap)
+priv fn place(mark: u64, parent: u64) -> u64 { mix(mix(mark) + parent) }
+
+priv fn Table.grow(mut table: Table, nodes: Vec<Node>, text: str) {
+    let old = std.mem.replace(mut table.slots, Vec.filled(table.slots.len() * 4, Slot {}))
+    let mask = table.slots.len() - 1
+    for it in old {
+        if it.id == 0 { continue }
+        let slot = place(it.mark, it.parent.to_u64()) & mask
+        let step: u64 = 0
+        while table.slots[slot].id != 0 && step + 1 < PROBES {
+            step += 1
+            slot = (slot + step) & mask
+        }
+        if table.slots[slot].id == 0 { table.slots[slot] = it } else {
+            table.rest.insert(child_key(text, nodes[it.id], it.parent.to_u64()), it.id.to_u64())
+            table.used -= 1
+        }
     }
 }
 
 /// Handles another value for a key that already has one.
-priv fn repeat(mut node: Node, move text: str, at: u64, options: Options) fails { ParseError } {
+priv fn repeat(mut nodes: Vec<Node>, id: u64, query: str, value: Span, raw: bool, at: u64, options: Options) fails { ParseError } {
     match options.repeated {
         .Fail => fail ParseError { kind: .Duplicate, at },
-        .First => {},
-        .Last => { node.value = .Str(text) },
+        // The value that is dropped can be wrong too.
+        .First => if raw { let _ = decode(query[value.from..value.to], at)? },
+        .Last => {
+            if nodes[id].raw { let _ = decode(query[nodes[id].first..nodes[id].last], at)? }
+            nodes[id].first = value.from
+            nodes[id].last = value.to
+            nodes[id].raw = raw
+        },
         .List => {
-            if node.count >= options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
-            node.count += 1
-            let items: Vec<Value> = match move std.mem.replace(mut node.value, .Str("")) {
-                .List(items) => items,
-                first => [first],
+            if is_leaf(nodes[id]) {
+                let only = Node { shape: .Text, from: at, len: 0, mark: 0, first: nodes[id].first, last: nodes[id].last, raw: nodes[id].raw }
+                let _ = add_node(mut nodes, only, id)
             }
-            items.push(.Str(text))
-            node.value = .List(move items)
+            let count = nodes[id].count
+            if count > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
+            let _ = add_node(mut nodes, Node { shape: .Text, from: at, len: 0, mark: count, first: value.from, last: value.to, raw }, id)
         },
     }
 }
 
-/// Turns the nodes into a tree. Children come after their parent, so the last node goes first.
-priv fn build(move nodes: Vec<Node>) -> Value fails { ParseError } {
-    let id = nodes.len()
-    while id > 0 {
-        id -= 1
-        let count = nodes[id].count
-        let child = nodes[id].last
-        match nodes[id].shape {
-            .Text => {},
-            .Names => {
-                let fields: Vec<(str, Value)> = Vec.with_capacity(count)
-                while child != 0 {
-                    fields.push((std.mem.take(mut nodes[child].name), std.mem.replace(mut nodes[child].value, .Str(""))))
-                    child = nodes[child].prev
-                }
-                fields.reverse()
-                nodes[id].value = .Object(move fields)
-            },
-            .Indexes | .Appended => {
-                let items: Vec<Value> = Vec.filled(count, .Str(""))
-                while child != 0 {
-                    let index = nodes[child].index
-                    // Each index is there once, so without a gap all are below the number of items.
-                    if index >= count { fail ParseError { kind: .Gap, at: after_gap(nodes, id) } }
-                    items[index] = std.mem.replace(mut nodes[child].value, .Str(""))
-                    child = nodes[child].prev
-                }
-                nodes[id].value = .List(move items)
-            },
+/// Up to this many levels of a tree are made with recursion, which is faster but needs stack space.
+priv const SHALLOW: u64 = 64
+
+/// Turns a node and all below it into a value.
+priv fn make(nodes: Vec<Node>, query: str, names: str, id: u64, levels: u64) -> Value fails { ParseError } {
+    if levels == 0 { return make_deep(nodes, query, names, id)? }
+    let node: view Node = nodes[id]
+    let child = node.first
+    if node.shape == .Names {
+        let fields: Vec<(str, Value)> = Vec.with_capacity(node.count)
+        while child != 0 {
+            let it: view Node = nodes[child]
+            let name = names[it.from..it.from + it.len].clone()
+            fields.push((name, if is_leaf(it) { leaf(query, it)? } else { make(nodes, query, names, child, levels - 1)? }))
+            child = it.next
+        }
+        return .Object(fields)
+    }
+    let items: Vec<Value> = Vec.with_capacity(node.count)
+    // Most indexes are in order.
+    while child != 0 {
+        let it: view Node = nodes[child]
+        if node.shape == .Indexes && it.mark != items.len() { break }
+        items.push(if is_leaf(it) { leaf(query, it)? } else { make(nodes, query, names, child, levels - 1)? })
+        child = it.next
+    }
+    if child != 0 {
+        while items.len() < node.count { items.push(.Str("")) }
+        while child != 0 {
+            let it: view Node = nodes[child]
+            // Each index is there once, so without a gap all are below the number of items.
+            if it.mark >= node.count { fail ParseError { kind: .Gap, at: after_gap(nodes) } }
+            items[it.mark] = if is_leaf(it) { leaf(query, it)? } else { make(nodes, query, names, child, levels - 1)? }
+            child = it.next
         }
     }
-    std.mem.replace(mut nodes[0].value, .Str(""))
+    .List(items)
 }
 
-/// Where the parameter starts that has the first index after a gap.
-priv fn after_gap(nodes: Vec<Node>, parent: u64) -> u64 {
+/// A container whose children are not all in it yet. It uses only one of the two `Vec`s.
+priv struct Open {
+    id: u64,
+    fields: Vec<(str, Value)>,
+    items: Vec<Value>,
+}
+
+@inline(always)
+priv fn Open.at(nodes: Vec<Node>, id: u64) -> Open {
+    let named = nodes[id].shape == .Names
+    let count = nodes[id].count
+    Open {
+        id
+        fields: if named { Vec.with_capacity(count) } else { [] }
+        items: if named { [] } else { Vec.with_capacity(count) }
+    }
+}
+
+/// The same as `make`, but without recursion.
+@inline(never)
+priv fn make_deep(nodes: Vec<Node>, query: str, names: str, top: u64) -> Value fails { ParseError } {
+    // The containers around `open`.
+    let around: Vec<Open> = []
+    let open = Open.at(nodes, top)
+    let id = nodes[top].first
+    loop {
+        while id != 0 && !is_leaf(nodes[id]) {
+            around.push(std.mem.replace(mut open, Open.at(nodes, id)))
+            id = nodes[id].first
+        }
+        let value: Value = .Str("")
+        if id != 0 { value = leaf(query, nodes[id])? } else {
+            id = open.id
+            let Open { fields, items, .. } = std.mem.replace(mut open, around.pop() ?? Open { id: 0, fields: [], items: [] })
+            value = if nodes[id].shape == .Names { .Object(fields) } else { .List(items) }
+            if id == top { return value }
+        }
+        let node: view Node = nodes[id]
+        let parent: view Node = nodes[open.id]
+        id = node.next
+        if parent.shape == .Names {
+            open.fields.push((names[node.from..node.from + node.len].clone(), value))
+            continue
+        }
+        // Each index is there once, so without a gap all are below the number of items.
+        if node.mark >= parent.count { fail ParseError { kind: .Gap, at: after_gap(nodes) } }
+        // Most indexes are in order.
+        if node.mark == open.items.len() { open.items.push(value) } else {
+            while open.items.len() < parent.count { open.items.push(.Str("")) }
+            open.items[node.mark] = value
+        }
+    }
+}
+
+@inline(always)
+priv fn is_leaf(node: Node) -> bool { node.shape == .Text && node.count == 0 }
+
+@inline(always)
+priv fn leaf(query: str, node: Node) -> Value fails { ParseError } {
+    let text: view str = query[node.first..node.last]
+    // `first_error` finds where it is wrong.
+    .Str(if node.raw { decode(text, 0)? } else { text.to_owned() })
+}
+
+/// Where the parameter starts that has the first index after a gap, in the last array with a gap.
+@cold
+priv fn after_gap(nodes: Vec<Node>) -> u64 {
+    let parent = nodes.len()
+    let gap = false
+    while !gap {
+        parent -= 1
+        if nodes[parent].shape != .Indexes { continue }
+        let child = nodes[parent].first
+        while child != 0 {
+            if nodes[child].mark >= nodes[parent].count { gap = true }
+            child = nodes[child].next
+        }
+    }
     let items: Vec<(u64, u64)> = []
-    let child = nodes[parent].last
+    let child = nodes[parent].first
     while child != 0 {
-        items.push((nodes[child].index, nodes[child].at))
-        child = nodes[child].prev
+        items.push((nodes[child].mark, nodes[child].from))
+        child = nodes[child].next
     }
     items.sort_by { a, b => a.0.cmp(b.0) }
     for i in 0..items.len() {
@@ -430,72 +1114,299 @@ priv fn after_gap(nodes: Vec<Node>, parent: u64) -> u64 {
     0
 }
 
-/// Writes a value. Its key is already at the end of `out`, from `first`. If the value needs more
+/// How many bytes a value needs in the query, without escapes. `key` is the length of its key.
+priv fn value_size(key: u64, value: Value) -> u64 {
+    match value {
+        .Str(text) => key + text.len() + 2 + if text.len() > 64 { more_for_escapes(text) } else { 0 },
+        .List(items) => {
+            let size: u64 = 0
+            // An index has as many digits as in this sum, or less.
+            let part = std.text.decimal_len(items.len()) + 2
+            for item in items { size += value_size(key + part, item) }
+            size
+        },
+        .Object(fields) => fields_size(key + 2, fields),
+    }
+}
+
+/// About how many more bytes a long text needs because of escapes, by those in its first 64 bytes. Without
+/// this, `out` would often grow and be copied.
+priv fn more_for_escapes(text: [u8]) -> u64 {
+    let v = std.simd.u8x64.load_tail(text, 0, '0')
+    let low = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(std.bytes.repeat_lut16_to_64(KEEP_LOW)), v & 15)
+    let high = std.simd.u8x64.swizzle(std.simd.u8x64.from_array(std.bytes.repeat_lut16_to_64(KEEP_HIGH)), v >> 4)
+    let count = ((low & high) == 0).bitmask().popcount()
+    count * text.len() / 32 + 32
+}
+
+priv fn fields_size(key: u64, fields: Vec<(str, Value)>) -> u64 {
+    let size: u64 = 0
+    for i in 0..fields.len() { size += value_size(key + fields[i].0.len(), fields[i].1) }
+    size
+}
+
+/// Free bytes that `room` leaves for the next short pieces, such as `[`, an index and `]=`.
+priv const SPARE: u64 = 32
+
+/// Makes room for `more` bytes and `SPARE` after `at`.
+@inline(always)
+priv fn room(mut out: Vec<u8>, at: u64, more: u64) {
+    if out.len() - at < more + SPARE { grow(mut out, at, more) }
+}
+
+@cold
+priv fn grow(mut out: Vec<u8>, at: u64, more: u64) {
+    out.resize_u8(std.num.max(out.len() * 2, at + more + SPARE), 0)
+}
+
+/// Writes a value. Its key is already in `out`, from `first` to `at`. If the value needs more
 /// parameters, each one starts with a copy of that key.
-priv fn write_value(mut out: str, first: u64, value: Value) fails { FormatError } {
-    let start = first
+priv fn write_value(mut out: Vec<u8>, mut at: u64, first: u64, value: Value) fails { FormatError } {
     match value {
         .Str(text) => {
-            out.push("=")
-            std.url.encode_component(mut out, text)
+            out[at] = '='
+            at += 1
+            let _ = write_text(mut out, mut at, text)
         },
         .List(items) => {
-            if items.is_empty() { fail FormatError { kind: .Empty, key: out[start..].clone() } }
-            let end = out.len()
-            let key = ""
+            if items.is_empty() { fail error_at(.Empty, out, first, at) }
+            let start = first
+            let end = at
             let plain = true
             for item in items {
                 if !(item is .Str(_)) { plain = false }
             }
             for i in 0..items.len() {
-                if i > 0 { start = next_key(mut out, mut key, first, end) }
-                out.push("[")
-                if !plain { out.push_u64(i) }
-                out.push("]")
-                write_value(mut out, start, items[i])?
+                if i > 0 { start = next_key(mut out, mut at, first, end) }
+                room(mut out, at, 0)
+                out[at] = '['
+                at += 1
+                if !plain { at = std.text.write_decimal(mut out, at, i) }
+                out[at] = ']'
+                at += 1
+                write_value(mut out, mut at, start, items[i])?
             }
         },
         .Object(fields) => {
-            if fields.is_empty() { fail FormatError { kind: .Empty, key: out[start..].clone() } }
-            write_fields(mut out, false, start, fields)?
+            if fields.is_empty() { fail error_at(.Empty, out, first, at) }
+            write_fields(mut out, mut at, false, first, fields)?
         },
     }
 }
 
-/// Starts the next parameter with the key at `out[first..end]`, and returns where it starts. `key` keeps
-/// the copy for the parameters after it. It is made this late because one for each level of a deep tree
-/// would use much memory.
-priv fn next_key(mut out: str, mut key: str, first: u64, end: u64) -> u64 {
-    if key.is_empty() { key = out[first..end].clone() }
-    out.push("&")
-    let start = out.len()
-    out.push(key)
+@cold
+priv fn error_at(kind: FormatError.Kind, out: Vec<u8>, first: u64, at: u64) -> FormatError {
+    let bytes: [u8] = out
+    FormatError { kind, key: std.text.from_utf8_slice(bytes[first..at]) ?? "" }
+}
+
+/// Starts the next parameter with a copy of the key at `out[first..end]`, and returns where it starts.
+@inline(always)
+priv fn next_key(mut out: Vec<u8>, mut at: u64, first: u64, end: u64) -> u64 {
+    let len = end - first
+    room(mut out, at, len)
+    out[at] = '&'
+    at += 1
+    let start = at
+    if len <= 16 {
+        let v = std.simd.u8x16.load(out, first)
+        std.simd.u8x16.store(v, mut out, at)
+    } else {
+        out.copy_within(at, first, len)
+    }
+    at += len
     start
 }
 
-/// Writes the values of an `Object`. Its key is already at the end of `out`, from `first`, and empty
-/// at the top.
-priv fn write_fields(mut out: str, top: bool, first: u64, fields: Vec<(str, Value)>) fails { FormatError } {
+/// Writes the values of an `Object`. Its key is already in `out`, from `first` to `at`, and empty at
+/// the top.
+priv fn write_fields(mut out: Vec<u8>, mut at: u64, top: bool, first: u64, fields: Vec<(str, Value)>) fails { FormatError } {
     let start = first
-    let end = out.len()
-    let key = ""
+    let end = at
     let repeated = first_repeat(fields)
     for i in 0..fields.len() {
-        if i > 0 { start = next_key(mut out, mut key, first, end) }
+        if i > 0 { start = next_key(mut out, mut at, first, end) }
         let name: view str = fields[i].0
-        if !top { out.push("[") }
-        std.url.encode_component(mut out, name)
-        if !top { out.push("]") }
-        if has_bracket(name) || (!top && (name.is_empty() || is_digits(name))) {
-            fail FormatError { kind: .Name, key: out[start..].clone() }
+        if !top {
+            out[at] = '['
+            at += 1
         }
-        if i == repeated { fail FormatError { kind: .Duplicate, key: out[start..].clone() } }
-        write_value(mut out, start, fields[i].1)?
+        let good = write_text(mut out, mut at, name) || !has_bracket(name)
+        if !top {
+            out[at] = ']'
+            at += 1
+            if name.is_empty() || is_digits(name) { good = false }
+        }
+        if !good { fail error_at(.Name, out, start, at) }
+        if i == repeated { fail error_at(.Duplicate, out, start, at) }
+        write_value(mut out, mut at, start, fields[i].1)?
     }
 }
 
-priv fn has_bracket(name: str) -> bool {
-    next_bracket(name, 0) < name.len()
+/// Bits for the low and the high half of a byte. A byte needs no escape if they have a bit in common.
+priv const KEEP_LOW: [u8; 16] = keep_table()
+priv const KEEP_HIGH: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+
+priv fn keeps(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' }
+
+priv fn keep_table() -> [u8; 16] {
+    let table = [0u8; 16]
+    for i in 32..128 {
+        if keeps(i.to_u8()) { table[i % 16] = table[i % 16] | (1u64 << (i / 16 - 2)).to_u8() }
+    }
+    table
+}
+
+/// The next 16 bytes, with '0' after the end of the text.
+@inline(always)
+priv fn block_at(text: [u8], at: u64) -> simd<u8, 16> {
+    if text.len() - at >= 16 { std.simd.u8x16.load(text, at) } else { std.simd.u8x16.load_tail(text, at, '0') }
+}
+
+/// One bit for each byte that needs an escape.
+@inline(always)
+priv fn escapes(v: simd<u8, 16>) -> u32 {
+    let low = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(KEEP_LOW), v & 15)
+    let high = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(KEEP_HIGH), v >> 4)
+    ((low & high) == 0).bitmask()
+}
+
+/// Writes a name or a value, percent-encoded. Returns whether nothing needed an escape.
+@inline
+priv fn write_text(mut out: Vec<u8>, mut at: u64, text: str) -> bool {
+    let bytes: [u8] = text
+    let len = bytes.len()
+    room(mut out, at, len)
+    if len > 16 { return write_long(mut out, mut at, bytes) }
+    if len >= 8 {
+        let a = std.bytes.load_u64_le(bytes, 0)
+        let b = std.bytes.load_u64_le(bytes, len - 8)
+        if escapes(two_words(a, b)) != 0 { return write_long(mut out, mut at, bytes) }
+        std.bytes.store_u64_le_slice(mut out, at, a)
+        std.bytes.store_u64_le_slice(mut out, at + len - 8, b)
+        at += len
+        return true
+    }
+    if len == 0 { return true }
+    let word = if len >= 4 {
+        std.bytes.load_u32_le(bytes, 0).to_u64() | std.bytes.load_u32_le(bytes, len - 4).to_u64() << (len * 8 - 32)
+    } else {
+        bytes[0].to_u64() | bytes[len / 2].to_u64() << (len / 2 * 8) | bytes[len - 1].to_u64() << (len * 8 - 8)
+    }
+    if escapes(two_words(word | 0x3030_3030_3030_3030 << (len * 8), 0x3030_3030_3030_3030)) != 0 { return write_long(mut out, mut at, bytes) }
+    std.bytes.store_u64_le_slice(mut out, at, word)
+    at += len
+    true
+}
+
+@inline(always)
+priv fn two_words(a: u64, b: u64) -> simd<u8, 16> {
+    let both = [0u8; 16]
+    std.simd.u64x2.store(std.simd.u64x2.from_array([a, b]), mut both, 0)
+    std.simd.u8x16.load(both, 0)
+}
+
+/// The same for text of more than 16 bytes, or with a byte that needs an escape.
+@inline(never)
+priv fn write_long(mut out: Vec<u8>, mut at: u64, text: [u8]) -> bool {
+    let clean = true
+    let from: u64 = 0
+    while from < text.len() {
+        room(mut out, at, 32)
+        let v = block_at(text, from)
+        let mask = escapes(v)
+        if mask == 0 {
+            std.simd.u8x16.store(v, mut out, at)
+            at += 16
+        } else {
+            clean = false
+            at = write_block(mut out, at, v, mask)
+        }
+        from += 16
+    }
+    // The bytes after the text.
+    at -= from - text.len()
+    clean
+}
+
+priv const HEX_DIGITS: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+/// For four bytes, which of them need an escape (as 4 bits) gives the places in `write_block` of the
+/// bytes to write.
+priv const SPREAD: [u8; 256] = spread_table()
+
+priv fn spread_table() -> [u8; 256] {
+    let table = [0u8; 256]
+    for mask in 0..16 {
+        let at = mask * 16
+        for i in 0..4 {
+            let places: Vec<u64> = if mask >> i & 1 == 0 { [i] } else { [12, 4 + i, 8 + i] }
+            for place in places {
+                table[at] = place.to_u8()
+                at += 1
+            }
+        }
+    }
+    table
+}
+
+/// How many bytes four bytes need, by which of them need an escape.
+priv const SIZES: [u8; 16] = [4, 6, 6, 8, 6, 8, 8, 10, 6, 8, 8, 10, 8, 10, 10, 12]
+
+/// The same for a block in which all bytes need an escape: for the 48 bytes to write, the places of the
+/// first digits, then of the second digits, and then each `%`. 128 gives 0.
+priv const TRIPLES: [u8; 144] = triple_table()
+
+priv fn triple_table() -> [u8; 144] {
+    let table = [128u8; 144]
+    for i in 0..48 {
+        if i % 3 == 1 { table[i] = (i / 3).to_u8() }
+        if i % 3 == 2 { table[48 + i] = (i / 3).to_u8() }
+        table[96 + i] = if i % 3 == 0 { '%' } else { 0 }
+    }
+    table
+}
+
+/// Writes 16 bytes of which some need an escape, and returns where they end.
+@inline(always)
+@overflow(wrap)
+priv fn write_block(mut out: [u8], from: u64, v: simd<u8, 16>, escapes: u32) -> u64 {
+    let hex = std.simd.u8x16.from_array(HEX_DIGITS)
+    let first = std.simd.u8x16.swizzle(hex, v >> 4)
+    let second = std.simd.u8x16.swizzle(hex, v & 15)
+    if escapes == 0xffff {
+        // Text in many languages has almost only such blocks.
+        for i in 0..3 {
+            let a = std.simd.u8x16.swizzle(first, std.simd.u8x16.load(TRIPLES, i * 16))
+            let b = std.simd.u8x16.swizzle(second, std.simd.u8x16.load(TRIPLES, 48 + i * 16))
+            let percents = std.simd.u8x16.load(TRIPLES, 96 + i * 16)
+            std.simd.u8x16.store(a | b | percents, mut out, from + i * 16)
+        }
+        return from + 48
+    }
+    let (texts, firsts, seconds) = (words(v), words(first), words(second))
+    let at = from
+    for i in 0..4 {
+        let mask = escapes >> (i * 4).to_u32() & 15
+        let all = [0u8; 16]
+        std.simd.u32x4.store(std.simd.u32x4.from_array([texts[i], firsts[i], seconds[i], 0x25]), mut all, 0)
+        let spread = std.simd.u8x16.load(SPREAD, mask.to_u64() * 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(all, 0), spread), mut out, at)
+        at += SIZES[mask].to_u64()
+    }
+    at
+}
+
+@inline(always)
+priv fn words(v: simd<u8, 16>) -> [u32; 4] {
+    let bytes = [0u8; 16]
+    std.simd.u8x16.store(v, mut bytes, 0)
+    std.simd.u32x4.to_array(std.simd.u32x4.load(bytes, 0))
+}
+
+priv fn has_bracket(text: str) -> bool {
+    let bytes: [u8] = text
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '[', ']') < bytes.len()
 }
 
 /// Checks the last byte first, because names like `a1` and `a2` differ there.
@@ -504,10 +1415,12 @@ priv fn same_name(a: str, b: str) -> bool {
     len == b.len() && (len == 0 || a.byte(len - 1) == b.byte(len - 1)) && a == b
 }
 
-/// The first field with a name that an earlier field has, or the number of fields.
+/// The first field with a name that an earlier field has, or the number of fields. Not inlined, because
+/// `write_fields` needs little stack space for each level.
+@inline(never)
 priv fn first_repeat(fields: Vec<(str, Value)>) -> u64 {
     let first = fields.len()
-    if first <= FEW {
+    if first <= 8 {
         for i in 1..fields.len() {
             for j in 0..i {
                 if same_name(fields[i].0, fields[j].0) { return i }
@@ -515,6 +1428,33 @@ priv fn first_repeat(fields: Vec<(str, Value)>) -> u64 {
         }
         return first
     }
+    // The same as below, but without an allocation.
+    if first <= 64 {
+        let slots = [0u8; 256]
+        for i in 0..first {
+            let slot = mix(mark(fields[i].0)) >> 56
+            while slots[slot] != 0 {
+                if same_name(fields[(slots[slot] - 1).to_u64()].0, fields[i].0) { return i }
+                slot = (slot + 1) & 255
+            }
+            slots[slot] = (i + 1).to_u8()
+        }
+        return first
+    }
+    // A hash table. If names that an attacker chooses need too many steps, a sort finds the name.
+    let steps = first * 4
+    let mask = std.u64.MAX >> first.leading_zeros() << 1 | 1
+    let slots: Vec<u64> = Vec.filled(mask + 1, 0)
+    for i in 0..first {
+        let slot = place(mark(fields[i].0), 0) & mask
+        while slots[slot] != 0 && steps > 0 {
+            if same_name(fields[slots[slot] - 1].0, fields[i].0) { return i }
+            slot = (slot + 1) & mask
+            steps -= 1
+        }
+        slots[slot] = i + 1
+    }
+    if steps > 0 { return first }
     let order = [i for i in 0..fields.len()]
     order.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
     for i in 1..order.len() {
@@ -522,3 +1462,4 @@ priv fn first_repeat(fields: Vec<(str, Value)>) -> u64 {
     }
     first
 }
+

@@ -143,6 +143,9 @@ test "keys and values are decoded" {
 }
 
 test "a broken escape or invalid UTF-8 fails" {
+    // The last three escapes alone would be the end of a character.
+    assert failure("a=%z4%80%80%80") == error(.Malformed, 0)
+    assert failure("a=%4z") == error(.Malformed, 0)
     for bad in ["%", "%2", "%zz", "100%", "%C3", "%FF", "%C0%AF", "%ED%A0%80", "é%A9"] {
         assert failure("x=1&a=$bad") == error(.Malformed, 4)
         assert failure("x=1&$bad=a") == error(.Malformed, 4)
@@ -237,6 +240,24 @@ test "many keys stay fast" {
 }
 
 // Up to 32 names are compared one by one, and more are in a map.
+// A search through all names, or a search from the start for each `[`, would need much longer.
+@timeout(ms: 20_000)
+test "hostile keys stay fast" {
+    let n: u64 = 20_000
+    let options = Options { max_params: n * 5, max_index: n, max_depth: n }
+    let side = std.text.repeat("s", 100)
+    let long = std.text.repeat("p", n)
+    let flat = std.text.join(["k$i" for i in 0..n * 5], "&")
+    let same = std.text.join(["$side${n + i}$side" for i in 0..n], "&")
+    let below = std.text.join(["$long[$i]" for i in 0..20], "&")
+    let turns = std.text.join(["${if i & 1 == 0 { "a" } else { "b" }}[c$i][d]" for i in 0..n], "&")
+    for query in [flat, same, below, turns] {
+        let tree = parse(query, options)?
+        assert format(tree)?.count("&") == query.count("&")
+    }
+    for piece in ["&", "%", "[", "%5B", "%41", "+", "a[&", "="] { let _ = try parse(std.text.repeat(piece, n), options) }
+}
+
 test "a parent can come back among few and many" {
     for n in [31u64, 32, 33, 34, 100] {
         for end in ["", "-the-same-end"] {
@@ -251,6 +272,189 @@ test "a parent can come back among few and many" {
             assert failure("$query&a[k0$end]") == error(.Conflict, query.len() + 1)
             assert failure("$query&a[]") == error(.Conflict, query.len() + 1)
         }
+    }
+}
+
+/// `a` with this many `[b]` below it.
+priv fn deep_key(levels: u64) -> str { "a${std.text.repeat("[b]", levels)}" }
+
+// `parse` uses recursion only for the first 64 levels.
+test "trees of any depth read back" {
+    for levels in [1u64, 2, 62, 63, 64, 65, 66, 67, 140] {
+        let key = deep_key(levels)
+        let options = Options { max_depth: 1000 }
+        // Containers of each kind, above, at and below the place where the recursion ends.
+        let query = "$key[c]=1&$key[d][1][x]=4&$key[d][0]=2&$key[e][]=5&$key[e][]=%36&$key[f]=7&a[g]=8"
+        let want = "$key[c]=1&$key[d][0]=2&$key[d][1][x]=4&$key[e][]=5&$key[e][]=6&$key[f]=7&a[g]=8"
+        assert format(parse(query, options)?)? == want
+        let repeated = Options { repeated: .List, ..options }
+        assert format(parse("$key=1&$key=%32&$key=3", repeated)?)? == "$key[]=1&$key[]=2&$key[]=3"
+        assert failure("$key[1]=2&x=1&$key[0]=1&$key[3]=0", options) == error(.Gap, 2 * key.len() + 16)
+        assert failure("$key[0]=%zz&x[1]=2", options) == error(.Malformed, 0)
+    }
+}
+
+test "a gap is found in the array that comes last" {
+    assert failure("a[1]=1&b[1]=2") == error(.Gap, 7)
+    assert failure("a[b][1]=1&a[c][0]=1&a[c][2]=1") == error(.Gap, 20)
+    assert failure("a[1][1]=1&a[0][0]=1") == error(.Gap, 0)
+}
+
+/// Text of `len` bytes, with `b` at `at`.
+priv fn text_with(len: u64, at: u64, b: str) -> str { "${std.text.repeat("x", at)}$b${std.text.repeat("x", len - at - 1)}" }
+
+// The search compares numbers that are made from the names, and names of different lengths in different
+// ways. A very long name gives a number only from its start and its end.
+test "names that differ in one byte are different" {
+    for len in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 63, 64, 65, 135, 136, 137, 138, 200, 300] {
+        let same = std.text.repeat("x", len)
+        let last = text_with(len, len - 1, "y")
+        for at in 0..len {
+            let name = text_with(len, at, "z")
+            assert parse("$same[a]&$name[a]")? == .Object([(same.clone(), one("a", text(""))), (name.clone(), one("a", text("")))])
+            let fields: Vec<(str, Value)> = [(last.clone(), text("1")), (name.clone(), text("2"))]
+            assert parse("$last=1&$name=2")? == .Object(fields.clone())
+            assert parse("a[$last]=1&a[$name]=2")? == one("a", .Object(fields.clone()))
+            assert parse("$last[a]=1&$name[a]=2")? == .Object([(last.clone(), one("a", text("1"))), (name.clone(), one("a", text("2")))])
+            assert failure("$last&$name&$name") == error(.Duplicate, 2 * len + 2)
+            assert failure("a[$last]&a[$name]&a[$name]") == error(.Duplicate, 2 * len + 8)
+            assert format(.Object(fields))? == "$last=1&$name=2"
+        }
+    }
+}
+
+// All these names get the same number, so the tables that find names have no place for most of them.
+test "many names with the same start and end are different" {
+    let side = std.text.repeat("s", 100)
+    let names = ["$side${1000 + i}$side" for i in 0..600]
+    for count in [40u64, 65, 200, 600] {
+        for start in ["", "a"] {
+            let query = ""
+            let fields: Vec<(str, Value)> = []
+            for i in 0..count {
+                // Other names in between, so that the table grows.
+                for name in ["k$i", names[i].clone(), "j$i"] {
+                    fields.push((name.clone(), text("$i")))
+                    query.push(if start == "" { "$name=$i&" } else { "a[$name]=$i&" })
+                }
+            }
+            let tree: Value = .Object(fields.clone())
+            assert parse(query, max_params: 2000)? == if start == "" { tree } else { one("a", move tree) }
+            assert format(.Object(fields.clone()))?.len() > 0
+            for name in [names[0].clone(), names[20].clone(), names[count - 1].clone(), "k0", "j39"] {
+                let again = if start == "" { name.clone() } else { "a[$name]" }
+                assert failure("$query$again", max_params: 2000) == error(.Duplicate, query.len())
+                assert failure("$query$again[]", max_params: 2000) == error(.Conflict, query.len())
+                let more = fields.clone()
+                more.push((name.clone(), text("")))
+                more.push(("k1", text("")))
+                assert unwritable(.Object(more)) == format_error(.Duplicate, name)
+            }
+        }
+    }
+}
+
+// The names with the same number are found again after the table has grown, whichever names it had before.
+test "names stay known when the table grows" {
+    let first = std.text.join(["k$i" for i in 0..90], "&")
+    let last = std.text.join(["k$i" for i in 90..700], "&")
+    for letter in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let side = std.text.repeat(letter, 100)
+        let names = ["$side${1000 + i}$side" for i in 0..40]
+        let same = std.text.join(names, "&")
+        for query in ["$first&$same&$last&", "$same&$first&$last&"] {
+            for name in names { assert failure("$query$name") == error(.Duplicate, query.len()) }
+        }
+    }
+}
+
+test "many parents can have the same names" {
+    let query = std.text.join(["p${n / 40}[k${n % 40}]=${n / 40}" for n in 0..2400], "&")
+    let expected: Value = .Object([("p$i", .Object([("k$j", text("$i")) for j in 0..40])) for i in 0..60])
+    assert parse(query, max_params: 2400)? == expected
+    assert format(expected)? == query
+}
+
+// `parse` looks at 64 bytes at once.
+test "the bytes with a meaning are found at each place" {
+    for before in 0..140 {
+        let pad = std.text.repeat("p", before)
+        assert parse("p=$pad&a=1&b=%32+&c")? == .Object([("p", text(pad)), ("a", text("1")), ("b", text("2 ")), ("c", text(""))])
+        let tree: Value = .Object([("p", text(pad)), ("a", .Object([("b", text("[1]")), ("c d", text("=2"))])), ("e", .List([text("+3")]))])
+        assert parse("p=$pad&a[b]=[1]&a[c+d]==2&e[]=%2B3")? == tree
+        assert parse("p=$pad&a%5Bb%5D=%5b1%5d&a[c%20d%5d==2&e%5B%5D=%2B3")? == tree
+        assert parse("p=$pad&a[b]=[1]&a%5Bc+d%5D==2&e%5B%5D=%2B3")? == tree
+        assert failure("p=$pad&a%5Bb%5D=1&a%5Bb%5D") == error(.Duplicate, before + 14)
+        assert failure("p=$pad&a%5Bb%5D=1&%5&%5D") == error(.Malformed, before + 14)
+        assert failure("p=$pad&a%5Bb=1") == error(.Brackets, before + 3)
+        assert failure("p=$pad%5") == error(.Malformed, 0)
+        assert failure("p=$pad&a=1&b=%") == error(.Malformed, before + 7)
+    }
+}
+
+// Values are decoded after all keys are read.
+test "a mistake in a value comes before later mistakes" {
+    for start in ["", "x[a]=1&", "x%5Ba%5D=1&"] {
+        let at = start.len()
+        for later in ["a=1", "b[", "b[1]=1", "a[b]=1", "b[c][d]=1", "%", "c[1000]"] {
+            assert failure("${start}a=%zz&$later", max_depth: 1) == error(.Malformed, at)
+            assert failure("${start}b&a=%FF&$later", max_depth: 1) == error(.Malformed, at + 2)
+        }
+        for repeated in [Repeated.First, Repeated.Last, Repeated.List] {
+            assert failure("${start}a=%zz&a=1", repeated: repeated) == error(.Malformed, at)
+            assert failure("${start}a=1&a=%zz&a=2", repeated: repeated) == error(.Malformed, at + 4)
+            assert failure("${start}a=1&a=%zz&b[", repeated: repeated) == error(.Malformed, at + 4)
+        }
+        // The parameter that fails counts too, but not if it is one too many.
+        assert failure("${start}a=1&a=%") == error(.Malformed, at + 4)
+        assert failure("${start}a[b]]=%") == error(.Malformed, at)
+        let params = Options { max_params: if start == "" { 1 } else { 2 } }
+        assert failure("${start}a=1&b=%", params) == error(.TooManyParams { max_params: params.max_params }, at + 4)
+        assert failure("${start}a=%&b=1", params) == error(.Malformed, at)
+    }
+}
+
+test "the same parent next to each other can still conflict" {
+    for query in ["a[b]=1&a[0]=2", "a[b]=1&a[]=2", "a[0]=1&a[b]=2", "a[0]=1&a[]=2", "a[]=1&a[0]=2", "a[]=1&a[b]=2", "a[b]=1&a[b][c]=2"] {
+        assert failure(query) == error(.Conflict, query.find("&")? + 1)
+        assert failure("x[$query".replace("&a[", "&x[a][").replace("x[a[", "x[a][")) is .Some(e) && e.kind == .Conflict
+    }
+    // Names that start like the parent before them, and a value with a bracket where that key has it.
+    assert format(parse("a[b][c]=1&a[bc][d]=2&a[b][e]=3&ab=x[f")?)? == "a[b][c]=1&a[b][e]=3&a[bc][d]=2&ab=x%5Bf"
+}
+
+// Escapes are written 16 bytes at once, and all of 16 bytes at once if each one needs an escape.
+test "text of each length reads back" {
+    for len in 0..140 {
+        for piece in ["x", " ", "é", "日", "x y", "x/", "~[x]", "abcdefghijklmno%"] {
+            let value = std.text.repeat(piece, len)
+            let pieces: Vec<str> = []
+            for b in std.bytes.of_str(value) {
+                let hex = "0123456789ABCDEF"
+                let high = (b / 16).to_u64()
+                let low = (b % 16).to_u64()
+                pieces.push(if b == '~' || (b >= 'a' && b <= 'z') { std.text.from_utf8([b]) ?? "" } else { "%${hex[high..high + 1]}${hex[low..low + 1]}" })
+            }
+            let encoded = std.text.join(pieces, "")
+            let tree: Value = .Object([("a", text(value)), ("b", .List([text(value), text("")])), (value.replace("[", "").replace("]", "").replace("a", "c"), text("1"))])
+            let query = format(tree)?
+            assert query.starts_with("a=$encoded&b[]=$encoded&b[]=&")
+            assert parse(query)? == tree
+            assert format(one("a", text(value)))? == "a=$encoded"
+            assert parse("a=${encoded.replace("%20", "+")}")? == one("a", text(value))
+        }
+    }
+}
+
+// The space for the query is a guess, and escapes make it too small.
+test "format makes room for everything" {
+    for name in ["n", "日本語日本語", std.text.repeat("é", 40), std.text.repeat("x", 90)] {
+        let tree = text("")
+        for i in 0..60 { tree = if i % 20 < 17 { .List([tree]) } else { one(name, tree) } }
+        let items: Vec<Value> = []
+        for _ in 0..12 { items.push(tree.clone()) }
+        let whole = one(name, .List(items))
+        assert parse(format(whole)?, max_depth: 100)? == whole
     }
 }
 
