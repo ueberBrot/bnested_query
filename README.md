@@ -8,7 +8,7 @@ A Blood library that reads query strings with nested keys, such as `filter[statu
 blood pkg add github:ueberBrot/blood-nested-query@v0.1.0 --name nested_query
 ```
 
-The library needs no capabilities and has no dependencies. Its tests use the `verify` package. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
+The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
 
 ## Example
 
