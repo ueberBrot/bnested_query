@@ -69,7 +69,9 @@ pub fn Value.as_str(value: Value) -> Option<view str>
 - Keys and values are decoded as in the `http` package: `%XX` is a byte and `+` is a space. `%5B` and `%5D` in a key are brackets too.
 - A key without `=` has the value `""`. Empty parameters, as in `a=1&&b=2`, are skipped. The first name can be empty: `=1` gives `{"": "1"}`.
 
-A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the byte offset `at` where the parameter starts. If several arrays have a gap, `at` is in one of them, not always the first.
+A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the byte offset `at` where the parameter starts. If several arrays have a gap, `at` is in one of them, not always the first. For a limit, `kind` has the value of the limit too.
+
+Print the error to get a message, such as ``too many parameters at byte 210; the option `max_params` allows 50``. It never contains text from the query, so you can log it.
 
 | Kind | Example |
 |---|---|
@@ -116,7 +118,7 @@ pub fn format(tree: Value) -> str
 - Names and values are percent-encoded, and a space becomes `%20`. The brackets of a key are not encoded.
 - `parse` turns the result into an equal tree, if its limits allow the size of the tree.
 
-`FormatError` has a `kind` and the `key` of the value that fails. These trees fail, because a query can't express them:
+`FormatError` has a `kind` and the `key` of the value that fails. The key contains names from the tree, so the message leaves it out and gives only the level. These trees fail, because a query can't express them:
 
 | Kind | Tree |
 |---|---|

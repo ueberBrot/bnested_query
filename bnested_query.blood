@@ -38,8 +38,8 @@ pub struct Options {
     pub max_index: u64 = 999,
 }
 
-/// Why a query can't be parsed.
-@derive(Copy, Eq, Show)
+/// Why a query can't be parsed. The message (`Show`) never contains text from the query.
+@derive(Copy, Eq)
 pub struct ParseError {
     pub kind: ParseError.Kind,
     /// Where the parameter that fails starts, as a byte offset in the query. If several arrays have a
@@ -61,18 +61,35 @@ pub enum ParseError.Kind {
     /// An array index without the one before it, as in `a[0]=1&a[2]=2`.
     Gap,
     /// More bracket parts than `max_depth`.
-    TooDeep,
+    TooDeep { max_depth: u64 },
     /// More parameters than `max_params`.
-    TooManyParams,
+    TooManyParams { max_params: u64 },
     /// An array index above `max_index`.
-    IndexTooLarge,
+    IndexTooLarge { max_index: u64 },
 }
 
-/// Why a tree can't be written as a query.
-@derive(Eq, Show)
+impl Show for ParseError {
+    fn show(x: Self, mut s: str) {
+        let at = x.at
+        s.push(match x.kind {
+            .Malformed => "broken percent escape or invalid UTF-8 in the parameter at byte $at; `%` needs two hex digits after it, and the decoded text must be UTF-8",
+            .Brackets => "misplaced bracket in the key at byte $at; after the name, a key can have only parts like `[b]`, `[0]` or `[]`, as in `a[b][0]=1`",
+            .Duplicate => "repeated key at byte $at; only keys with `[]` can repeat, as in `a[]=1&a[]=2`, unless the option `repeated` allows it",
+            .Conflict => "key at byte $at does not fit an earlier key; keys with the same parent must all use names, indexes or `[]`, as in `a[b]=1&a[c]=2`, and a key with a value can't have parts below it",
+            .Gap => "missing array index before the key at byte $at; indexes must start at 0 and have no gaps, as in `a[0]=1&a[1]=2`",
+            .TooDeep { max_depth } => "too many bracket parts in the key at byte $at; the option `max_depth` allows $max_depth",
+            .TooManyParams { max_params } => "too many parameters at byte $at; the option `max_params` allows $max_params",
+            .IndexTooLarge { max_index } => "too large array index at byte $at; the option `max_index` allows 0 to $max_index",
+        })
+    }
+}
+
+/// Why a tree can't be written as a query. The message (`Show`) never contains text from the tree.
+@derive(Eq)
 pub struct FormatError {
     pub kind: FormatError.Kind,
-    /// The key of the value that fails, as it would be in the query. Empty for the whole tree.
+    /// The key of the value that fails, as it would be in the query. Empty for the whole tree. It has
+    /// names from the tree, so it is not in the message.
     pub key: str,
 }
 
@@ -86,6 +103,19 @@ pub enum FormatError.Kind {
     Name,
     /// A name that is in the same `Object` twice.
     Duplicate,
+}
+
+impl Show for FormatError {
+    fn show(x: Self, mut s: str) {
+        // Brackets in a name are encoded, so each `[` in the key starts one level.
+        let level = x.key.count("[") + 1
+        s.push(match x.kind {
+            .NotObject => "top of the tree is not an `Object`; put the value under a name",
+            .Empty => "empty `List` or `Object` at level $level of the tree, see `key`; leave it out, because a query can't express it",
+            .Name => "name that a query can't express at level $level of the tree, see `key`; a name can't contain `[` or `]`, and below level 1 it can't be empty or only digits",
+            .Duplicate => "name that is in one `Object` twice at level $level of the tree, see `key`; use a `List` for several values",
+        })
+    }
 }
 
 /// Returns the value with this name, or `.None` if `value` is not an `Object` or has no such name.
@@ -161,7 +191,7 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
         // `next_param` skips empty parameters too, but the errors need the start of the parameter.
         let at = query.skip_bytes(next, { b => b == '&' })
         if at == query.len() { break }
-        if params >= options.max_params { fail ParseError { kind: .TooManyParams, at } }
+        if params >= options.max_params { fail ParseError { kind: .TooManyParams { max_params: options.max_params }, at } }
         params += 1
         next = at
         let param = std.url.next_param(query, mut next) catch {
@@ -202,15 +232,15 @@ priv fn split_key(key: str, at: u64, options: Options) -> Vec<Part> fails { Pars
         if close == end || std.bytes.find_byte(bytes, from, close, '[') < close {
             fail ParseError { kind: .Brackets, at }
         }
-        if parts.len() > options.max_depth { fail ParseError { kind: .TooDeep, at } }
+        if parts.len() > options.max_depth { fail ParseError { kind: .TooDeep { max_depth: options.max_depth }, at } }
         let name: view str = key[from..close]
         if name.is_empty() {
             parts.push(.Append)
         } else if is_digits(name) {
             let index = std.num.parse_u64(name) catch {
-                std.Malformed { .. } | std.Overflow { .. } => fail ParseError { kind: .IndexTooLarge, at }
+                std.Malformed { .. } | std.Overflow { .. } => fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at }
             }
-            if index > options.max_index { fail ParseError { kind: .IndexTooLarge, at } }
+            if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
             parts.push(.Index(index))
         } else {
             parts.push(.Name(name.to_owned()))
@@ -244,7 +274,7 @@ priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move par
             .Index(n) => { index = n },
             .Append => {
                 index = nodes[parent].children.len()
-                if index > options.max_index { fail ParseError { kind: .IndexTooLarge, at } }
+                if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
             },
         }
         let key = ChildKey { parent, index, name: name.clone() }
@@ -256,7 +286,7 @@ priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move par
                     .First => {},
                     .Last => { nodes[id].text = text },
                     .List => {
-                        if nodes[id].more.len() >= options.max_index { fail ParseError { kind: .IndexTooLarge, at } }
+                        if nodes[id].more.len() >= options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
                         nodes[id].more.push(text)
                     },
                 }

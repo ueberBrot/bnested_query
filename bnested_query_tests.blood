@@ -41,7 +41,7 @@ test "a list of repeated keys is written with brackets" {
     assert tree == one("a", .List([.List([text("1"), text("2")]), text("x")]))
     let query = format(tree)?
     assert query == "a[0][]=1&a[0][]=2&a[1]=x"
-    assert failure(query, max_depth: 1) == error(.TooDeep, 0)
+    assert failure(query, max_depth: 1) == error(.TooDeep { max_depth: 1 }, 0)
     assert parse(query)? == tree
 }
 
@@ -49,10 +49,10 @@ test "the option for repeated keys keeps the other rules" {
     for repeated in [Repeated.First, Repeated.Last, Repeated.List] {
         assert failure("a=1&a[b]=2", repeated: repeated) == error(.Conflict, 4)
         assert failure("a=1&a[]=2", repeated: repeated) == error(.Conflict, 4)
-        assert failure("a=1&a=2&a=3", repeated: repeated, max_params: 2) == error(.TooManyParams, 8)
+        assert failure("a=1&a=2&a=3", repeated: repeated, max_params: 2) == error(.TooManyParams { max_params: 2 }, 8)
     }
     assert parse("a=1&a=2", repeated: .List, max_index: 1)? == one("a", .List([text("1"), text("2")]))
-    assert failure("a=1&a=2&a=3", repeated: .List, max_index: 1) == error(.IndexTooLarge, 8)
+    assert failure("a=1&a=2&a=3", repeated: .List, max_index: 1) == error(.IndexTooLarge { max_index: 1 }, 8)
 }
 
 test "names in brackets nest" {
@@ -184,9 +184,9 @@ test "flat queries read as in std.url and http" {
 
 test "nesting is limited" {
     assert format(parse("a[b][c][d][e][f]=1")?)? == "a[b][c][d][e][f]=1"
-    assert failure("x=1&a[b][c][d][e][f][g]=1") == error(.TooDeep, 4)
-    assert failure("a[][][][][][]=1") == error(.TooDeep, 0)
-    assert failure("a[b]=1", max_depth: 0) == error(.TooDeep, 0)
+    assert failure("x=1&a[b][c][d][e][f][g]=1") == error(.TooDeep { max_depth: 5 }, 4)
+    assert failure("a[][][][][][]=1") == error(.TooDeep { max_depth: 5 }, 0)
+    assert failure("a[b]=1", max_depth: 0) == error(.TooDeep { max_depth: 0 }, 0)
     assert parse("a=1", max_depth: 0)? == one("a", text("1"))
     assert format(parse("a[b][c][d][e][f][g]=1", max_depth: 6)?)? == "a[b][c][d][e][f][g]=1"
 }
@@ -194,7 +194,7 @@ test "nesting is limited" {
 test "a very deep key does not overflow the stack" {
     let query = "a"
     for _ in 0..100_000 { query.push("[b]") }
-    assert failure(query) == error(.TooDeep, 0)
+    assert failure(query) == error(.TooDeep { max_depth: 5 }, 0)
     assert parse(query, max_depth: 100_000)?.get_view("a").is_some()
 }
 
@@ -204,24 +204,24 @@ test "the number of parameters is limited" {
     assert parse(query)?.get_view("a999").is_some()
     let end = query.len()
     query.push("&b&c")
-    assert failure(query) == error(.TooManyParams, end + 1)
+    assert failure(query) == error(.TooManyParams { max_params: 1000 }, end + 1)
     assert parse(query, max_params: 1002)?.get_view("c").is_some()
-    assert failure("a", max_params: 0) == error(.TooManyParams, 0)
+    assert failure("a", max_params: 0) == error(.TooManyParams { max_params: 0 }, 0)
     assert parse("&", max_params: 0)? == .Object([])
 }
 
 test "the highest array index is limited" {
-    assert failure("a[1000]=x") == error(.IndexTooLarge, 0)
+    assert failure("a[1000]=x") == error(.IndexTooLarge { max_index: 999 }, 0)
     assert failure("a[999]=x") == error(.Gap, 0)
-    assert failure("x=1&a[999999999]=x") == error(.IndexTooLarge, 4)
-    assert failure("a[18446744073709551616]=x", max_index: std.u64.MAX) == error(.IndexTooLarge, 0)
+    assert failure("x=1&a[999999999]=x") == error(.IndexTooLarge { max_index: 999 }, 4)
+    assert failure("a[18446744073709551616]=x", max_index: std.u64.MAX) == error(.IndexTooLarge { max_index: std.u64.MAX }, 0)
     // The array is not allocated before the gap is found.
     assert failure("a[18446744073709551615]=x", max_index: std.u64.MAX) == error(.Gap, 0)
     assert parse("a[0]=x&a[1]=y", max_index: 1)?.get_view("a").is_some()
-    assert failure("a[0]=x&a[1]=y", max_index: 0) == error(.IndexTooLarge, 7)
+    assert failure("a[0]=x&a[1]=y", max_index: 0) == error(.IndexTooLarge { max_index: 0 }, 7)
     // The limit is the same for both notations.
     assert parse("a[]=x&a[]=y", max_index: 1)?.get_view("a").is_some()
-    assert failure("a[]=x&a[]=y&a[]=z", max_index: 1) == error(.IndexTooLarge, 12)
+    assert failure("a[]=x&a[]=y&a[]=z", max_index: 1) == error(.IndexTooLarge { max_index: 1 }, 12)
     for query in ["a[0]", "a[]"] { assert parse(query, max_index: 0)? == one("a", .List([text("")])) }
     // Leading zeros do not count, also in a part that is longer than any `u64`.
     assert parse("a[0000000000000000000000000]", max_index: 0)? == one("a", .List([text("")]))
@@ -276,4 +276,34 @@ test "a tree that a query can't express fails" {
     assert unwritable(one("a", one("01", text("")))) == format_error(.Name, "a[01]")
     assert unwritable(.Object([("a", text("1")), ("a", text("2"))])) == format_error(.Duplicate, "a")
     assert unwritable(one("x", .Object([("a", text("1")), ("a", text("2"))]))) == format_error(.Duplicate, "x[a]")
+}
+
+/// The message of a query that must fail.
+priv fn parse_message(query: str, options: Options = .{}) -> str {
+    let .Some(error) = failure(query, options) else { return "no error" }
+    "$error"
+}
+
+test "a parse error says what is wrong, where, and what is allowed" {
+    assert parse_message("x=1&a=%zz") == "broken percent escape or invalid UTF-8 in the parameter at byte 4; `%` needs two hex digits after it, and the decoded text must be UTF-8"
+    assert parse_message("x=1&a[b=1") == "misplaced bracket in the key at byte 4; after the name, a key can have only parts like `[b]`, `[0]` or `[]`, as in `a[b][0]=1`"
+    assert parse_message("x=1&x=2") == "repeated key at byte 4; only keys with `[]` can repeat, as in `a[]=1&a[]=2`, unless the option `repeated` allows it"
+    assert parse_message("x=1&x[b]=2") == "key at byte 4 does not fit an earlier key; keys with the same parent must all use names, indexes or `[]`, as in `a[b]=1&a[c]=2`, and a key with a value can't have parts below it"
+    assert parse_message("x=1&a[2]=2") == "missing array index before the key at byte 4; indexes must start at 0 and have no gaps, as in `a[0]=1&a[1]=2`"
+    assert parse_message("x=1&a[b][c]=2", max_depth: 1) == "too many bracket parts in the key at byte 4; the option `max_depth` allows 1"
+    assert parse_message("x=1&y=2", max_params: 1) == "too many parameters at byte 4; the option `max_params` allows 1"
+    assert parse_message("x=1&a[1000]=2") == "too large array index at byte 4; the option `max_index` allows 0 to 999"
+}
+
+/// The message of a tree that must fail.
+priv fn format_message(tree: Value) -> str {
+    let .Some(error) = unwritable(tree) else { return "no error" }
+    "$error"
+}
+
+test "a format error says what is wrong, at which level, and what to do" {
+    assert format_message(text("a")) == "top of the tree is not an `Object`; put the value under a name"
+    assert format_message(one("a", .List([]))) == "empty `List` or `Object` at level 1 of the tree, see `key`; leave it out, because a query can't express it"
+    assert format_message(one("a", .List([one("[secret]", text(""))]))) == "name that a query can't express at level 3 of the tree, see `key`; a name can't contain `[` or `]`, and below level 1 it can't be empty or only digits"
+    assert format_message(one("x", .Object([("a", text("1")), ("a", text("2"))]))) == "name that is in one `Object` twice at level 2 of the tree, see `key`; use a `List` for several values"
 }

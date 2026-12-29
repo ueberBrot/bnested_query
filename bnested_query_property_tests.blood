@@ -69,12 +69,12 @@ priv fn model_path(key: str, options: Options) -> Vec<Step> fails { ParseError.K
     let path: Vec<Step> = [.Name(pieces[0].clone())]
     for i in 1..pieces.len() {
         let end = pieces[i].find("]") catch { NotFound {} => fail ParseError.Kind.Brackets }
-        if i > options.max_depth { fail ParseError.Kind.TooDeep }
+        if i > options.max_depth { fail ParseError.Kind.TooDeep { max_depth: options.max_depth } }
         let name: view str = pieces[i][..end]
         if name.is_empty() {
             path.push(.Item(0))
         } else if only_digits(name) {
-            let .Some(index) = number_up_to(name, options.max_index) else { fail ParseError.Kind.IndexTooLarge }
+            let .Some(index) = number_up_to(name, options.max_index) else { fail ParseError.Kind.IndexTooLarge { max_index: options.max_index } }
             path.push(.Index(index))
         } else {
             path.push(.Name(name.to_owned()))
@@ -110,16 +110,16 @@ priv fn model_place(mut path: Vec<Step>, earlier: Vec<Param>, options: Options) 
         }
         if depth == path.len() {
             if same > 0 && options.repeated == .Fail { fail ParseError.Kind.Duplicate }
-            if same > options.max_index && options.repeated == .List { fail ParseError.Kind.IndexTooLarge }
+            if same > options.max_index && options.repeated == .List { fail ParseError.Kind.IndexTooLarge { max_index: options.max_index } }
         } else if path[depth] is .Item(_) {
-            if same > options.max_index { fail ParseError.Kind.IndexTooLarge }
+            if same > options.max_index { fail ParseError.Kind.IndexTooLarge { max_index: options.max_index } }
             path[depth] = .Item(same)
         }
     }
 }
 
 priv fn model_param(field: str, at: u64, earlier: Vec<Param>, options: Options) -> Param fails { ParseError.Kind } {
-    if earlier.len() >= options.max_params { fail ParseError.Kind.TooManyParams }
+    if earlier.len() >= options.max_params { fail ParseError.Kind.TooManyParams { max_params: options.max_params } }
     let equals = field.find("=") catch { NotFound {} => field.len() }
     let key = model_decode(field[..equals])?
     let text = if equals == field.len() { "" } else { model_decode(field[equals + 1..])? }
@@ -366,9 +366,9 @@ priv fn count_query(mut seen: Map<str, u64>, want: Want, params: Vec<Param>, opt
             .Duplicate => "Duplicate",
             .Conflict => "Conflict",
             .Gap => "Gap",
-            .TooDeep => "TooDeep",
-            .TooManyParams => "TooManyParams",
-            .IndexTooLarge => "IndexTooLarge",
+            .TooDeep { .. } => "TooDeep",
+            .TooManyParams { .. } => "TooManyParams",
+            .IndexTooLarge { .. } => "IndexTooLarge",
         }),
     }
 }
@@ -570,11 +570,11 @@ test "a tree reads back with limits of exactly its size, and fails with less" {
         // The first name is not a bracket part.
         let exact = Options { max_params: size.params, max_depth: size.depth.saturating_sub(1), max_index: size.index }
         let holds = (try parse(query, exact)).ok() == .Some(tree)
-        if size.params > 0 { holds = holds && fails_with(query, .TooManyParams, Options { max_params: size.params - 1, ..exact }) }
-        if size.depth > 1 { holds = holds && fails_with(query, .TooDeep, Options { max_depth: size.depth - 2, ..exact }) }
+        if size.params > 0 { holds = holds && fails_with(query, .TooManyParams { max_params: size.params - 1 }, Options { max_params: size.params - 1, ..exact }) }
+        if size.depth > 1 { holds = holds && fails_with(query, .TooDeep { max_depth: size.depth - 2 }, Options { max_depth: size.depth - 2, ..exact }) }
         if size.index > 0 {
             limited += 1
-            holds = holds && fails_with(query, .IndexTooLarge, Options { max_index: size.index - 1, ..exact })
+            holds = holds && fails_with(query, .IndexTooLarge { max_index: size.index - 1 }, Options { max_index: size.index - 1, ..exact })
         }
         holds
     }
