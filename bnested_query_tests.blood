@@ -236,6 +236,24 @@ test "many keys stay fast" {
     assert format(tree)? == query
 }
 
+// Up to 32 names are compared one by one, and more are in a map.
+test "a parent can come back among few and many" {
+    for n in [31u64, 32, 33, 34, 100] {
+        for end in ["", "-the-same-end"] {
+            let query = ""
+            let want: Vec<(str, Value)> = []
+            for i in 0..n { want.push(("k$i$end", .Object([("x", text("$i")), ("y", text("$i")), ("z", text("$i"))]))) }
+            for name in ["x", "y", "z"] {
+                for i in 0..n { query.push("&a[k$i$end][$name]=$i&b[k$i$end][$name]=$i") }
+            }
+            assert parse(query)? == .Object([("a", .Object(want.clone())), ("b", .Object(move want))])
+            assert failure("$query&a[k0$end][z]") == error(.Duplicate, query.len() + 1)
+            assert failure("$query&a[k0$end]") == error(.Conflict, query.len() + 1)
+            assert failure("$query&a[]") == error(.Conflict, query.len() + 1)
+        }
+    }
+}
+
 test "get_view finds a name and as_str reads text" {
     let tree = parse("a[b]=c&d[]=e")?
     assert tree.as_str().is_none()
@@ -276,6 +294,16 @@ test "a tree that a query can't express fails" {
     assert unwritable(one("a", one("01", text("")))) == format_error(.Name, "a[01]")
     assert unwritable(.Object([("a", text("1")), ("a", text("2"))])) == format_error(.Duplicate, "a")
     assert unwritable(one("x", .Object([("a", text("1")), ("a", text("2"))]))) == format_error(.Duplicate, "x[a]")
+}
+
+test "the first repeated name fails among few and many" {
+    for n in [31u64, 32, 33, 100] {
+        let fields = [("k$i", text("")) for i in 0..n - 2]
+        assert format(.Object(fields.clone()))?.starts_with("k0=")
+        fields.push(("k9", text("")))
+        fields.push(("k1", text("")))
+        assert unwritable(.Object(move fields)) == format_error(.Duplicate, "k9")
+    }
 }
 
 /// The message of a query that must fail.

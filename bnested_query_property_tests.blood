@@ -230,10 +230,11 @@ priv fn draw_part(mut t: std.Tape, kind: u64) -> str {
 }
 
 /// Many keys with one parent, in a mixed order. Sometimes one is gone, there twice or of another kind.
+/// Up to 32 names and more than 32 are found in different ways, and so are names with the same end.
 priv fn draw_wide_query(mut t: std.Tape) -> str {
-    let (start, end) = [("a[k", "]"), ("a[", "]"), ("k", "")][t.pick(3)].clone()
+    let (start, end) = [("a[k", "]"), ("a[", "]"), ("k", ""), ("a[k", "-the-same-end]")][t.pick(4)].clone()
     let params: Vec<str> = []
-    for i in 0..2 + t.pick(40) { params.push("$start$i$end=$i") }
+    for i in 0..2 + t.pick(60) { params.push("$start$i$end=$i") }
     for i in 0..params.len() { params.swap(i, t.pick(params.len())) }
     match t.pick(5) {
         4 => params.push("a[]=x"),
@@ -353,7 +354,7 @@ priv fn count_query(mut seen: Map<str, u64>, want: Want, params: Vec<Param>, opt
     match want {
         .Tree(_) => {
             if size.depth >= 2 && size.params >= 3 { count(mut seen, "nested tree") }
-            if size.params >= 20 { count(mut seen, "many keys") }
+            if size.params > 32 { count(mut seen, "many keys") }
             if most_repeats(params) > 0 { count(mut seen, "${options.repeated}") }
             if size.depth > 0 && options.max_depth == size.depth { count(mut seen, "exactly max_depth") }
             if size.params > 0 && options.max_params == size.params { count(mut seen, "exactly max_params") }
@@ -507,7 +508,7 @@ priv fn draw_value(mut t: std.Tape, depth: u64, mistakes: bool) -> Value {
 
 /// An `Object` with many names, and sometimes one of them twice.
 priv fn draw_wide_object(mut t: std.Tape) -> Value {
-    let names = ["k$i" for i in 0..1 + t.pick(40)]
+    let names = ["k$i" for i in 0..1 + t.pick(60)]
     if t.bool() { names.push(names[t.pick(names.len())].clone()) }
     .Object([(name.clone(), draw_value(mut t, 5, true)) for name in names])
 }
@@ -524,6 +525,7 @@ test "format does the same as a slow model" {
         t.show("tree", tree)
         t.show("want", want)
         t.show("got", try format(tree))
+        if tree is .Object(fields) && fields.len() > 32 { count(mut seen, "many names") }
         count(mut seen, match want {
             .Ok(query) => if query.contains("][") { "nested query" } else { "flat query" },
             .Err(error) => match error.kind {
@@ -535,7 +537,7 @@ test "format does the same as a slow model" {
         })
         (try format(tree)) == want
     }
-    for label in ["NotObject", "Empty", "Name", "Duplicate", "nested query"] {
+    for label in ["NotObject", "Empty", "Name", "Duplicate", "nested query", "many names"] {
         std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true)
     }
 }

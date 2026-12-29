@@ -145,8 +145,10 @@ priv enum Shape {
     Appended,
 }
 
+/// A bracket part of a key. A name is a range of bytes in the key.
+@derive(Copy)
 priv enum Part {
-    Name(str),
+    Name { from: u64, to: u64 },
     Index(u64),
     Append,
 }
@@ -156,11 +158,14 @@ priv struct Node {
     shape: Shape,
     at: u64,
     name: str = "",
+    /// The index in an array, or the `mark` of the name.
     index: u64 = 0,
-    text: str = "",
-    /// The other values of a repeated key, for `Repeated.List`.
-    more: Vec<str> = [],
-    children: Vec<u64> = [],
+    value: Value = .Str(""),
+    /// The number of children. For a text, how many values came after the first.
+    count: u64 = 0,
+    /// The newest child, and the next older child of the same parent. 0 is none.
+    last: u64 = 0,
+    prev: u64 = 0,
 }
 
 /// Finds a child by its parent and its name or index.
@@ -170,6 +175,10 @@ priv struct ChildKey {
     index: u64,
     name: str,
 }
+
+/// Up to this many names are compared one by one, which is faster than a map or a sort. With more
+/// names, that would make a hostile query slow.
+priv const FEW: u64 = 32
 
 /// Parses a query, without a leading `?`, into an `Object`.
 ///
@@ -183,23 +192,26 @@ priv struct ChildKey {
 ///
 /// Fails with `ParseError` for a query that breaks these rules or goes over a limit in `options`.
 pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
-    let nodes: Vec<Node> = [Node { shape: .Names, at: 0 }]
+    // Room for a typical query, but never much memory for a long one.
+    let nodes: Vec<Node> = Vec.with_capacity(4 + std.num.min(query.len() / 12, 64))
+    nodes.push(Node { shape: .Names, at: 0 })
     let ids: std.BTreeMap<ChildKey, u64> = std.BTreeMap.new()
+    let parts: Vec<Part> = []
     let params: u64 = 0
     let next: u64 = 0
     while true {
         // `next_param` skips empty parameters too, but the errors need the start of the parameter.
         let at = query.skip_bytes(next, { b => b == '&' })
         if at == query.len() { break }
+        next = at
         if params >= options.max_params { fail ParseError { kind: .TooManyParams { max_params: options.max_params }, at } }
         params += 1
-        next = at
         let param = std.url.next_param(query, mut next) catch {
             std.NotFound {} => break
             std.Malformed { .. } => fail ParseError { kind: .Malformed, at }
         }
-        let parts = split_key(param.key, at, options)?
-        add(mut nodes, mut ids, move parts, param.value, at, options)?
+        let first = split_key(param.key, mut parts, at, options)?
+        add(mut nodes, mut ids, param.key, first, parts, param.value, at, options)?
     }
     build(move nodes)?
 }
@@ -214,25 +226,30 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
 pub fn format(tree: Value) -> str fails { FormatError } {
     let .Object(fields) = tree else { fail FormatError { kind: .NotObject, key: "" } }
     let out = ""
-    write_fields(mut out, .None, fields)?
+    write_fields(mut out, .None, 0, fields)?
     out
 }
 
-priv fn split_key(key: str, at: u64, options: Options) -> Vec<Part> fails { ParseError } {
+/// Where the next bracket is, or the end. A plain loop, because names are short.
+priv fn next_bracket(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && bytes[i] != '[' && bytes[i] != ']' { i += 1 }
+    i
+}
+
+/// Writes the bracket parts of a key to `parts`. Returns the length of the name before them.
+priv fn split_key(key: str, mut parts: Vec<Part>, at: u64, options: Options) -> u64 fails { ParseError } {
     let bytes: [u8] = key
     let end = bytes.len()
-    let open = std.bytes.find_byte(bytes, 0, end, '[')
-    if std.bytes.find_byte(bytes, 0, open, ']') < open { fail ParseError { kind: .Brackets, at } }
-    let first: view str = key[..open]
-    let parts: Vec<Part> = [.Name(first.to_owned())]
+    let open = next_bracket(bytes, 0)
+    let first = open
+    parts.clear()
     while open < end {
         if bytes[open] != '[' { fail ParseError { kind: .Brackets, at } }
         let from = open + 1
-        let close = std.bytes.find_byte(bytes, from, end, ']')
-        if close == end || std.bytes.find_byte(bytes, from, close, '[') < close {
-            fail ParseError { kind: .Brackets, at }
-        }
-        if parts.len() > options.max_depth { fail ParseError { kind: .TooDeep { max_depth: options.max_depth }, at } }
+        let close = next_bracket(bytes, from)
+        if close == end || bytes[close] == '[' { fail ParseError { kind: .Brackets, at } }
+        if parts.len() >= options.max_depth { fail ParseError { kind: .TooDeep { max_depth: options.max_depth }, at } }
         let name: view str = key[from..close]
         if name.is_empty() {
             parts.push(.Append)
@@ -243,143 +260,259 @@ priv fn split_key(key: str, at: u64, options: Options) -> Vec<Part> fails { Pars
             if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
             parts.push(.Index(index))
         } else {
-            parts.push(.Name(name.to_owned()))
+            parts.push(.Name { from, to: close })
         }
         open = close + 1
     }
-    parts
+    first
 }
 
 priv fn is_digits(name: str) -> bool {
     !name.is_empty() && name.skip_bytes(0, { b => std.text.is_ascii_digit(b) }) == name.len()
 }
 
-/// Adds the nodes that `parts` needs, and the value at the end of them.
-priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move parts: Vec<Part>, move text: str, at: u64, options: Options)
-    fails { ParseError }
-{
+/// A number for a name, so that a search compares few names in full. Different names can have the same
+/// one. It uses the end of a long name, because numbered names differ there.
+priv fn mark(name: str) -> u64 {
+    let bytes: [u8] = name
+    let end = bytes.len()
+    if end >= 8 { return std.bytes.load_u64_be(bytes, end - 8) }
+    if end >= 4 { return std.bytes.load_u32_be(bytes, 0).to_u64() << 32 | std.bytes.load_u32_be(bytes, end - 4).to_u64() }
+    if end == 0 { return 0 }
+    bytes[0].to_u64() << 16 | bytes[end / 2].to_u64() << 8 | bytes[end - 1].to_u64()
+}
+
+/// Adds the nodes that a key needs, and the value at the end of them. `first` is the length of the name
+/// before `parts`.
+priv fn add(
+    mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, key: str, first: u64, parts: Vec<Part>, move text: str, at: u64, options: Options,
+) fails { ParseError } {
     let parent: u64 = 0
-    for i in 0..parts.len() {
-        let shape: Shape = if i + 1 == parts.len() { .Text } else {
-            match parts[i + 1] {
-                .Name(_) => .Names,
+    let part: Part = .Name { from: 0, to: first }
+    for i in 0..=parts.len() {
+        let shape: Shape = if i == parts.len() { .Text } else {
+            match parts[i] {
+                .Name { .. } => .Names,
                 .Index(_) => .Indexes,
                 .Append => .Appended,
             }
         }
-        let name = ""
-        let index: u64 = 0
-        match parts[i] {
-            .Name(part) => { name = part.clone() },
-            .Index(n) => { index = n },
-            .Append => {
-                index = nodes[parent].children.len()
-                if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
-            },
+        let (from, to, index): (u64, u64, u64) = match part {
+            .Name { from, to } => (from, to, mark(key[from..to])),
+            .Index(n) => (0, 0, n),
+            .Append => (0, 0, nodes[parent].count),
         }
-        let key = ChildKey { parent, index, name: name.clone() }
-        if ids.get_cloned(key) is .Some(id) {
-            if nodes[id].shape != shape { fail ParseError { kind: .Conflict, at } }
+        let name: view str = key[from..to]
+        let id: u64 = 0
+        if nodes[parent].shape == .Appended {
+            // Each `[]` is a new item, so there is nothing to find.
+            if index > options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
+        } else {
+            id = if nodes[parent].count > FEW {
+                find_many(mut ids, ChildKey { parent, index, name: name.to_owned() }, nodes.len())
+            } else {
+                find_child(nodes, parent, index, name)
+            }
+        }
+        if id == 0 {
+            id = nodes.len()
+            nodes.push(Node { shape, at, name: name.to_owned(), index, prev: nodes[parent].last })
+            nodes[parent].last = id
+            nodes[parent].count += 1
+            if nodes[parent].count == FEW + 1 && nodes[parent].shape != .Appended { remember(nodes, mut ids, parent) }
             if shape == .Text {
-                match options.repeated {
-                    .Fail => fail ParseError { kind: .Duplicate, at },
-                    .First => {},
-                    .Last => { nodes[id].text = text },
-                    .List => {
-                        if nodes[id].more.len() >= options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
-                        nodes[id].more.push(text)
-                    },
-                }
+                nodes[id].value = .Str(text)
                 return
             }
-            parent = id
         } else {
-            let id = nodes.len()
-            nodes[parent].children.push(id)
-            nodes.push(Node { shape, at, name, index })
-            ids.insert(move key, id)
-            parent = id
+            if nodes[id].shape != shape { fail ParseError { kind: .Conflict, at } }
+            if shape == .Text { return repeat(mut nodes[id], text, at, options)? }
         }
+        parent = id
+        part = parts[i]
     }
-    nodes[parent].text = text
+}
+
+/// The child with this index or name, or 0. Looks at each child.
+priv fn find_child(nodes: Vec<Node>, parent: u64, index: u64, name: str) -> u64 {
+    let id = nodes[parent].last
+    while id != 0 {
+        if nodes[id].index == index && nodes[id].name == name { break }
+        id = nodes[id].prev
+    }
+    id
+}
+
+/// The same for a parent whose children are in `ids`. If there is no such child, `new` is put there.
+priv fn find_many(mut ids: std.BTreeMap<ChildKey, u64>, move key: ChildKey, new: u64) -> u64 {
+    // `replace` finds and inserts in one search, but a child that is there must keep its number.
+    let again = key.clone()
+    let .Some(id) = ids.replace(move key, new) else { return 0 }
+    ids.insert(move again, id)
+    id
+}
+
+/// Puts all children of a node into `ids`.
+priv fn remember(nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, parent: u64) {
+    let id = nodes[parent].last
+    while id != 0 {
+        ids.insert(ChildKey { parent, index: nodes[id].index, name: nodes[id].name.clone() }, id)
+        id = nodes[id].prev
+    }
+}
+
+/// Handles another value for a key that already has one.
+priv fn repeat(mut node: Node, move text: str, at: u64, options: Options) fails { ParseError } {
+    match options.repeated {
+        .Fail => fail ParseError { kind: .Duplicate, at },
+        .First => {},
+        .Last => { node.value = .Str(text) },
+        .List => {
+            if node.count >= options.max_index { fail ParseError { kind: .IndexTooLarge { max_index: options.max_index }, at } }
+            node.count += 1
+            let items: Vec<Value> = match move std.mem.replace(mut node.value, .Str("")) {
+                .List(items) => items,
+                first => [first],
+            }
+            items.push(.Str(text))
+            node.value = .List(move items)
+        },
+    }
 }
 
 /// Turns the nodes into a tree. Children come after their parent, so the last node goes first.
 priv fn build(move nodes: Vec<Node>) -> Value fails { ParseError } {
-    let values: Vec<Value> = Vec.with_capacity(nodes.len())
-    for _ in 0..nodes.len() { values.push(.Str("")) }
     let id = nodes.len()
     while id > 0 {
         id -= 1
-        let children = std.mem.take(mut nodes[id].children)
-        values[id] = match nodes[id].shape {
-            .Text => {
-                let first: Value = .Str(std.mem.take(mut nodes[id].text))
-                let more = std.mem.take(mut nodes[id].more)
-                if more.is_empty() { first } else {
-                    let items: Vec<Value> = [move first]
-                    for text in move more { items.push(.Str(text)) }
-                    .List(move items)
-                }
-            },
+        let count = nodes[id].count
+        let child = nodes[id].last
+        match nodes[id].shape {
+            .Text => {},
             .Names => {
-                let fields: Vec<(str, Value)> = Vec.with_capacity(children.len())
-                for child in children {
-                    fields.push((std.mem.take(mut nodes[child].name), std.mem.replace(mut values[child], .Str(""))))
+                let fields: Vec<(str, Value)> = Vec.with_capacity(count)
+                while child != 0 {
+                    fields.push((std.mem.take(mut nodes[child].name), std.mem.replace(mut nodes[child].value, .Str(""))))
+                    child = nodes[child].prev
                 }
-                .Object(move fields)
+                fields.reverse()
+                nodes[id].value = .Object(move fields)
             },
             .Indexes | .Appended => {
-                children.sort_by { a, b => nodes[a].index.cmp(nodes[b].index) }
-                let items: Vec<Value> = Vec.with_capacity(children.len())
-                for child in children {
-                    if nodes[child].index != items.len() { fail ParseError { kind: .Gap, at: nodes[child].at } }
-                    items.push(std.mem.replace(mut values[child], .Str("")))
+                let items: Vec<Value> = Vec.filled(count, .Str(""))
+                while child != 0 {
+                    let index = nodes[child].index
+                    // Each index is there once, so without a gap all are below the number of items.
+                    if index >= count { fail ParseError { kind: .Gap, at: after_gap(nodes, id) } }
+                    items[index] = std.mem.replace(mut nodes[child].value, .Str(""))
+                    child = nodes[child].prev
                 }
-                .List(move items)
+                nodes[id].value = .List(move items)
             },
         }
     }
-    std.mem.replace(mut values[0], .Str(""))
+    std.mem.replace(mut nodes[0].value, .Str(""))
 }
 
-priv fn write_value(mut out: str, key: str, value: Value) fails { FormatError } {
+/// Where the parameter starts that has the first index after a gap.
+priv fn after_gap(nodes: Vec<Node>, parent: u64) -> u64 {
+    let items: Vec<(u64, u64)> = []
+    let child = nodes[parent].last
+    while child != 0 {
+        items.push((nodes[child].index, nodes[child].at))
+        child = nodes[child].prev
+    }
+    items.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..items.len() {
+        if items[i].0 != i { return items[i].1 }
+    }
+    0
+}
+
+/// Writes a value. Its key is already at the end of `out`, from `first`. If the value needs more
+/// parameters, each one starts with a copy of that key.
+priv fn write_value(mut out: str, first: u64, value: Value) fails { FormatError } {
+    let start = first
     match value {
         .Str(text) => {
-            if !out.is_empty() { out.push("&") }
-            out.push(key)
             out.push("=")
             std.url.encode_component(mut out, text)
         },
         .List(items) => {
-            if items.is_empty() { fail FormatError { kind: .Empty, key: key.clone() } }
+            let key: str = out[start..].clone()
+            if items.is_empty() { fail FormatError { kind: .Empty, key } }
             let plain = true
             for item in items {
                 if !(item is .Str(_)) { plain = false }
             }
             for i in 0..items.len() {
-                write_value(mut out, if plain { "$key[]" } else { "$key[$i]" }, items[i])?
+                if i > 0 { start = next_key(mut out, key) }
+                out.push("[")
+                if !plain { out.push_u64(i) }
+                out.push("]")
+                write_value(mut out, start, items[i])?
             }
         },
         .Object(fields) => {
-            if fields.is_empty() { fail FormatError { kind: .Empty, key: key.clone() } }
-            write_fields(mut out, .Some(key.clone()), fields)?
+            let key: str = out[start..].clone()
+            if fields.is_empty() { fail FormatError { kind: .Empty, key } }
+            write_fields(mut out, .Some(key), start, fields)?
         },
     }
 }
 
-/// Writes the values of an `Object`. `parent` is its key, or `.None` at the top.
-priv fn write_fields(mut out: str, parent: Option<str>, fields: Vec<(str, Value)>) fails { FormatError } {
-    let names: std.BTreeSet<str> = std.BTreeSet.new()
+/// Starts the next parameter, and returns where its key starts.
+priv fn next_key(mut out: str, key: str) -> u64 {
+    out.push("&")
+    let start = out.len()
+    out.push(key)
+    start
+}
+
+/// Writes the values of an `Object`. `parent` is its key, or `.None` at the top. That key is already at
+/// the end of `out`, from `first`.
+priv fn write_fields(mut out: str, parent: Option<str>, first: u64, fields: Vec<(str, Value)>) fails { FormatError } {
+    let start = first
+    let repeated = first_repeat(fields)
     for i in 0..fields.len() {
+        if i > 0 { start = next_key(mut out, parent ?? "") }
         let name: view str = fields[i].0
-        let encoded = ""
-        std.url.encode_component(mut encoded, name)
-        let key = if parent is .Some(prefix) { "$prefix[$encoded]" } else { encoded }
-        if name.contains("[") || name.contains("]") || (parent.is_some() && (name.is_empty() || is_digits(name))) {
-            fail FormatError { kind: .Name, key }
+        if parent.is_some() { out.push("[") }
+        std.url.encode_component(mut out, name)
+        if parent.is_some() { out.push("]") }
+        if has_bracket(name) || (parent.is_some() && (name.is_empty() || is_digits(name))) {
+            fail FormatError { kind: .Name, key: out[start..].clone() }
         }
-        if !names.insert(name.to_owned()) { fail FormatError { kind: .Duplicate, key } }
-        write_value(mut out, key, fields[i].1)?
+        if i == repeated { fail FormatError { kind: .Duplicate, key: out[start..].clone() } }
+        write_value(mut out, start, fields[i].1)?
     }
+}
+
+priv fn has_bracket(name: str) -> bool {
+    next_bracket(name, 0) < name.len()
+}
+
+/// Checks the last byte first, because names like `a1` and `a2` differ there.
+priv fn same_name(a: str, b: str) -> bool {
+    let len = a.len()
+    len == b.len() && (len == 0 || a.byte(len - 1) == b.byte(len - 1)) && a == b
+}
+
+/// The first field with a name that an earlier field has, or the number of fields.
+priv fn first_repeat(fields: Vec<(str, Value)>) -> u64 {
+    let first = fields.len()
+    if first <= FEW {
+        for i in 1..fields.len() {
+            for j in 0..i {
+                if same_name(fields[i].0, fields[j].0) { return i }
+            }
+        }
+        return first
+    }
+    let order = [i for i in 0..fields.len()]
+    order.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
+    for i in 1..order.len() {
+        if order[i] < first && fields[order[i]].0 == fields[order[i - 1]].0 { first = order[i] }
+    }
+    first
 }
