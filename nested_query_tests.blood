@@ -24,6 +24,26 @@ test "flat keys keep their order" {
     assert parse("0=x&1=y")? == .Object([("0", text("x")), ("1", text("y"))])
 }
 
+test "repeated keys follow the option" {
+    assert parse("a=1&b=x&a=2&a=3", repeated: .First)? == .Object([("a", text("1")), ("b", text("x"))])
+    assert parse("a=1&b=x&a=2&a=3", repeated: .Last)? == .Object([("a", text("3")), ("b", text("x"))])
+    assert parse("a=1&b=x&a=2&a=3", repeated: .List)?
+        == .Object([("a", .List([text("1"), text("2"), text("3")])), ("b", text("x"))])
+    assert parse("a[b]=1&a[b]=2", repeated: .List)? == one("a", one("b", .List([text("1"), text("2")])))
+    assert parse("a=1", repeated: .List)? == one("a", text("1"))
+    assert parse("a[]=1&a[]=1", repeated: .First)? == one("a", .List([text("1"), text("1")]))
+}
+
+test "the option for repeated keys keeps the other rules" {
+    for repeated in [Repeated.First, Repeated.Last, Repeated.List] {
+        assert failure("a=1&a[b]=2", repeated: repeated) == error(.Conflict, 4)
+        assert failure("a=1&a[]=2", repeated: repeated) == error(.Conflict, 4)
+        assert failure("a=1&a=2&a=3", repeated: repeated, max_params: 2) == error(.TooManyParams, 8)
+    }
+    assert parse("a=1&a=2", repeated: .List, max_index: 1)? == one("a", .List([text("1"), text("2")]))
+    assert failure("a=1&a=2&a=3", repeated: .List, max_index: 1) == error(.IndexTooLarge, 8)
+}
+
 test "names in brackets nest" {
     assert parse("a[b]=c")? == one("a", one("b", text("c")))
     assert parse("a[b][c][d]=e")? == one("a", one("b", one("c", one("d", text("e")))))

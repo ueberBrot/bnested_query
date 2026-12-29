@@ -46,7 +46,7 @@ A key is a name and then any number of parts in brackets.
 - A part of only the digits 0-9 is an array index. Indexes can come in any order, but they start at 0 and have no gaps.
 - Each `[]` adds one item. For items with several fields, use indexes: `a[0][b]=1&a[0][c]=2`.
 - Keys with the same parent use the same kind of part: names, indexes or `[]`.
-- Each key can be there only once, except that `[]` can repeat. To read repeated plain keys, such as `tag=a&tag=b`, use `http.Form.parse`.
+- Each key can be there only once, except that `[]` can repeat. The option `repeated` changes this, see below.
 
 ## Read a query
 
@@ -75,10 +75,23 @@ A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the b
 |---|---|
 | `Malformed` | `a=%zz`, or `a=%FF`, which is not UTF-8 |
 | `Brackets` | `a[b=1`, `a]=1`, `a[[b]]=1`, `a[b]c=1` |
-| `Duplicate` | `a=1&a=2` |
+| `Duplicate` | `a=1&a=2`, if `repeated` is `.Fail` |
 | `Conflict` | `a=1&a[b]=2`, `a[]=1&a[b]=2`, `a[]=1&a[0]=2` |
 | `Gap` | `a[0]=1&a[2]=2` |
 | `TooDeep`, `TooManyParams`, `IndexTooLarge` | The query goes over a limit. |
+
+### Repeated keys
+
+HTML forms and many APIs repeat a plain key, as in `tag=a&tag=b`. The option `repeated` decides what `parse` does:
+
+| `repeated` | Result for `tag=a&tag=b` |
+|---|---|
+| `.Fail` (default) | `Duplicate` |
+| `.First` | `{tag: "a"}` |
+| `.Last` | `{tag: "b"}` |
+| `.List` | `{tag: ["a", "b"]}` |
+
+With `.List`, a key that is there once still gives text: `tag=a` is `{tag: "a"}`.
 
 ### Limits
 
@@ -88,7 +101,7 @@ Pass a limit to change it, for example `nested_query.parse(query, max_params: 50
 |---|---|---|
 | `max_depth` | 5 | Bracket parts in one key |
 | `max_params` | 1000 | Parameters, without empty ones |
-| `max_index` | 999 | The highest array index, also for arrays with `[]` |
+| `max_index` | 999 | The highest array index, also for arrays from `[]` or `.List` |
 
 There is no limit for the length of the query. Keep `max_depth` below 1000, because `format`, `==` and `Show` use stack space for each level of the tree.
 

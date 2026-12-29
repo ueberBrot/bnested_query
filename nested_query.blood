@@ -11,15 +11,29 @@ pub enum Value {
     Object(Vec<(str, Value)>),
 }
 
-/// Limits for `parse`. A query that goes over one of them fails.
+/// What `parse` does when a key without `[]` at its end is there more than once, as in `tag=a&tag=b`.
+@derive(Copy, Eq, Show)
+pub enum Repeated {
+    /// Fail with `Duplicate`.
+    Fail,
+    /// Keep the first value.
+    First,
+    /// Keep the last value.
+    Last,
+    /// Make a `List` of all values. A key that is there once still gives a `Str`.
+    List,
+}
+
+/// How `parse` reads a query. A query that goes over one of the limits fails.
 @derive(Copy)
 pub struct Options {
+    pub repeated: Repeated = .Fail,
     /// The most bracket parts in one key. `a[b][c]` has two. Keep this below 1000: `format`, `==` and
     /// `Show` use stack space for each level of the tree. `parse` does not.
     pub max_depth: u64 = 5,
     /// The most parameters. Empty ones, as in `a=1&&b=2`, do not count.
     pub max_params: u64 = 1000,
-    /// The highest index in an array. It also limits arrays that are written with `[]`.
+    /// The highest index in an array. It also limits arrays that come from `[]` or `.List`.
     pub max_index: u64 = 999,
 }
 
@@ -38,7 +52,7 @@ pub enum ParseError.Kind {
     /// Brackets that do not pair up, are nested, or have text after them, as in `a[b`, `a[[b]]` or
     /// `a[b]c`.
     Brackets,
-    /// The same key a second time, as in `a=1&a=2`.
+    /// The same key a second time, as in `a=1&a=2`, if `repeated` is `.Fail`.
     Duplicate,
     /// A key that is used in two ways, as in `a=1&a[b]=2`, `a[]=1&a[b]=2` or `a[]=1&a[0]=2`.
     Conflict,
@@ -112,6 +126,8 @@ priv struct Node {
     name: str = "",
     index: u64 = 0,
     text: str = "",
+    /// The other values of a repeated key, for `Repeated.List`.
+    more: Vec<str> = [],
     children: Vec<u64> = [],
 }
 
@@ -128,29 +144,30 @@ priv struct ChildKey {
 /// - A key is a name and then any number of parts in brackets: `[name]`, `[0]` or `[]`. A part of
 ///   only the digits 0-9 is an array index. `[]` adds one item to an array.
 /// - All keys with the same parent use the same kind of part. Each key is there only once, except
-///   that `[]` can repeat.
+///   that `[]` can repeat. `options.repeated` can allow other keys to repeat.
 /// - Array indexes can come in any order, but they start at 0 and have no gaps.
 /// - Keys and values are percent-decoded, and `+` is a space. `%5B` and `%5D` are brackets too.
 /// - A key without `=` has the value `""`. Empty parameters, as in `a=1&&b=2`, are skipped.
 ///
 /// Fails with `ParseError` for a query that breaks these rules or goes over a limit in `options`.
 pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
-    let bytes: [u8] = query
     let nodes: Vec<Node> = [Node { shape: .Names, at: 0 }]
     let ids: std.BTreeMap<ChildKey, u64> = std.BTreeMap.new()
     let params: u64 = 0
-    let from: u64 = 0
-    while from < bytes.len() {
-        let to = std.bytes.find_byte(bytes, from, bytes.len(), '&')
-        if to > from {
-            if params >= options.max_params { fail ParseError { kind: .TooManyParams, at: from } }
-            params += 1
-            let eq = std.bytes.find_byte(bytes, from, to, '=')
-            let parts = split_key(decode(query[from..eq], from)?, from, options)?
-            let text = if eq < to { decode(query[eq + 1..to], from)? } else { "" }
-            add(mut nodes, mut ids, move parts, move text, from, options.max_index)?
+    let next: u64 = 0
+    while true {
+        // `next_param` skips empty parameters too, but the errors need the start of the parameter.
+        let at = query.skip_bytes(next, { b => b == '&' })
+        if at == query.len() { break }
+        if params >= options.max_params { fail ParseError { kind: .TooManyParams, at } }
+        params += 1
+        next = at
+        let param = std.url.next_param(query, mut next) catch {
+            std.NotFound {} => break
+            std.Malformed { .. } => fail ParseError { kind: .Malformed, at }
         }
-        from = to + 1
+        let parts = split_key(param.key, at, options)?
+        add(mut nodes, mut ids, move parts, param.value, at, options)?
     }
     build(move nodes)?
 }
@@ -167,12 +184,6 @@ pub fn format(tree: Value) -> str fails { FormatError } {
     let out = ""
     write_fields(mut out, .None, fields)?
     out
-}
-
-priv fn decode(raw: view str, at: u64) -> str fails { ParseError } {
-    let text = ""
-    std.url.decode_component(raw, mut text) catch { std.Malformed { .. } => fail ParseError { kind: .Malformed, at } }
-    text
 }
 
 priv fn split_key(key: str, at: u64, options: Options) -> Vec<Part> fails { ParseError } {
@@ -208,15 +219,11 @@ priv fn split_key(key: str, at: u64, options: Options) -> Vec<Part> fails { Pars
 }
 
 priv fn is_digits(name: str) -> bool {
-    let bytes: [u8] = name
-    for b in bytes {
-        if b < '0' || b > '9' { return false }
-    }
-    !bytes.is_empty()
+    !name.is_empty() && name.skip_bytes(0, { b => std.text.is_ascii_digit(b) }) == name.len()
 }
 
 /// Adds the nodes that `parts` needs, and the value at the end of them.
-priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move parts: Vec<Part>, move text: str, at: u64, max_index: u64)
+priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move parts: Vec<Part>, move text: str, at: u64, options: Options)
     fails { ParseError }
 {
     let parent: u64 = 0
@@ -235,13 +242,24 @@ priv fn add(mut nodes: Vec<Node>, mut ids: std.BTreeMap<ChildKey, u64>, move par
             .Index(n) => { index = n },
             .Append => {
                 index = nodes[parent].children.len()
-                if index > max_index { fail ParseError { kind: .IndexTooLarge, at } }
+                if index > options.max_index { fail ParseError { kind: .IndexTooLarge, at } }
             },
         }
         let key = ChildKey { parent, index, name: name.clone() }
         if ids.get_cloned(key) is .Some(id) {
             if nodes[id].shape != shape { fail ParseError { kind: .Conflict, at } }
-            if shape == .Text { fail ParseError { kind: .Duplicate, at } }
+            if shape == .Text {
+                match options.repeated {
+                    .Fail => fail ParseError { kind: .Duplicate, at },
+                    .First => {},
+                    .Last => { nodes[id].text = text },
+                    .List => {
+                        if nodes[id].more.len() >= options.max_index { fail ParseError { kind: .IndexTooLarge, at } }
+                        nodes[id].more.push(text)
+                    },
+                }
+                return
+            }
             parent = id
         } else {
             let id = nodes.len()
@@ -263,7 +281,15 @@ priv fn build(move nodes: Vec<Node>) -> Value fails { ParseError } {
         id -= 1
         let children = std.mem.take(mut nodes[id].children)
         values[id] = match nodes[id].shape {
-            .Text => .Str(std.mem.take(mut nodes[id].text)),
+            .Text => {
+                let first: Value = .Str(std.mem.take(mut nodes[id].text))
+                let more = std.mem.take(mut nodes[id].more)
+                if more.is_empty() { first } else {
+                    let items: Vec<Value> = [move first]
+                    for text in more { items.push(.Str(text.clone())) }
+                    .List(move items)
+                }
+            },
             .Names => {
                 let fields: Vec<(str, Value)> = Vec.with_capacity(children.len())
                 for child in children {
