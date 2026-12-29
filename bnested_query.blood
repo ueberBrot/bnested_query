@@ -88,7 +88,7 @@ impl Show for ParseError {
 @derive(Eq)
 pub struct FormatError {
     pub kind: FormatError.Kind,
-    /// The key of the value that fails, as it would be in the query. Empty for the whole tree. It has
+    /// The key of the value that fails, as it would be in the query. Empty for `NotObject`. It has
     /// names from the tree, so it is not in the message.
     pub key: str,
 }
@@ -422,6 +422,7 @@ priv fn read_param(
     }
     let text: view str = if names.is_empty() { query } else { names }
     add(mut nodes, mut ids, mut recent, query, text, start, key, value, raw, at, options)?
+    // Its key is not in the query.
     if escaped { recent.len = 0 }
     value.to + 1
 }
@@ -582,8 +583,8 @@ priv fn Scan.skip_to(mut scan: Scan, bytes: [u8], at: u64) {
     scan.mask = scan.mask >> (at - scan.start) << (at - scan.start)
 }
 
-/// The container that the last parameter was put into, and its key in the query. If the key has a `[]`,
-/// it is the container before that. The next parameter often goes to the same one.
+/// The container that the last key with brackets was put into, and its key in the query. If the key has a
+/// `[]`, it is the container before that. The next parameter often goes to the same one.
 @derive(Copy)
 priv struct Recent {
     from: u64,
@@ -593,7 +594,6 @@ priv struct Recent {
 
 @inline(always)
 priv fn same_bytes(bytes: [u8], a: u64, b: u64, len: u64) -> bool {
-    if a + len > bytes.len() || b + len > bytes.len() { return false }
     if len >= 8 {
         if std.bytes.load_u64_le(bytes, a) != std.bytes.load_u64_le(bytes, b) { return false }
         if len <= 16 { return std.bytes.load_u64_le(bytes, a + len - 8) == std.bytes.load_u64_le(bytes, b + len - 8) }
@@ -618,6 +618,7 @@ priv fn decode(text: str, at: u64) -> str fails { ParseError } {
             if b == '%' {
                 if bytes.len() - i < 3 { fail ParseError { kind: .Malformed, at } }
                 let n = HEX[bytes[i + 1]].to_u64() << 4 | HEX[bytes[i + 2]].to_u64()
+                // With only a wrong second digit, `n` is 255. That byte is never valid UTF-8.
                 if n > 255 { fail ParseError { kind: .Malformed, at } }
                 out[len] = n.to_u8()
                 i += 3

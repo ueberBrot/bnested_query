@@ -248,7 +248,7 @@ test "hostile keys stay fast" {
     let side = std.text.repeat("s", 100)
     let long = std.text.repeat("p", n)
     let flat = std.text.join(["k$i" for i in 0..n * 5], "&")
-    let same = std.text.join(["$side${n + i}$side" for i in 0..n], "&")
+    let same = std.text.join(["$side${n + i}$side" for i in 0..n * 2], "&")
     let below = std.text.join(["$long[$i]" for i in 0..20], "&")
     let turns = std.text.join(["${if i & 1 == 0 { "a" } else { "b" }}[c$i][d]" for i in 0..n], "&")
     for query in [flat, same, below, turns] {
