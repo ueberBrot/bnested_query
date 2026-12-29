@@ -195,6 +195,7 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
     // Room for a typical query, but never much memory for a long one.
     let nodes: Vec<Node> = Vec.with_capacity(4 + std.num.min(query.len() / 12, 64))
     nodes.push(Node { shape: .Names, at: 0 })
+    // Not a `Map`: its hash has no secret key, so names chosen by an attacker can make it slow.
     let ids: std.BTreeMap<ChildKey, u64> = std.BTreeMap.new()
     let parts: Vec<Part> = []
     let params: u64 = 0
