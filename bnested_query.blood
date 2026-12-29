@@ -1,6 +1,6 @@
 /// Reads query strings with nested keys, such as `filter[status]=open&ids[]=1`, into a tree, and
 /// writes a tree back as a query string.
-namespace nested_query
+namespace bnested_query
 
 /// One value in the tree. The tree that `parse` returns is always an `Object` at the top.
 @derive(Eq, Show)

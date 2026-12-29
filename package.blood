@@ -1,5 +1,5 @@
 Package {
-    name: "nested_query"
+    name: "bnested_query"
     version: "0.1.0"
     toolchain: "0.0.26"
     caps: []

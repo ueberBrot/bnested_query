@@ -1,11 +1,11 @@
-# nested_query
+# bnested_query
 
 A Blood library that reads query strings with nested keys, such as `filter[status]=open&ids[]=1&ids[]=2`, into a tree. It also writes a tree back as a query string.
 
 ## Install
 
 ```sh
-blood pkg add github:ueberBrot/blood-nested-query@v0.1.0 --name nested_query
+blood pkg add github:ueberBrot/bnested_query@v0.1.0
 ```
 
 The library needs no capabilities and has no dependencies. It is tested with Blood 0.0.26 on macOS and Linux. Windows is untested.
@@ -18,7 +18,7 @@ This is [`examples/basic_tests.blood`](examples/basic_tests.blood).
 namespace examples.basic
 
 test "read a filter and a list of ids" {
-    let query = nested_query.parse("filter[status]=open&ids[]=1&ids[]=2")?
+    let query = bnested_query.parse("filter[status]=open&ids[]=1&ids[]=2")?
 
     let .Some(filter) = query.get_view("filter") else { assert false; return }
     let .Some(status) = filter.get_view("status") else { assert false; return }
@@ -27,7 +27,7 @@ test "read a filter and a list of ids" {
     let .Some(.List(ids)) = query.get_view("ids") else { assert false; return }
     assert ids.len() == 2
 
-    assert nested_query.format(query)? == "filter[status]=open&ids[]=1&ids[]=2"
+    assert bnested_query.format(query)? == "filter[status]=open&ids[]=1&ids[]=2"
 }
 ```
 
@@ -95,7 +95,7 @@ With `.List`, a key that is there once still gives text: `tag=a` is `{tag: "a"}`
 
 ### Limits
 
-Pass a limit to change it, for example `nested_query.parse(query, max_params: 50)`.
+Pass a limit to change it, for example `bnested_query.parse(query, max_params: 50)`.
 
 | Option | Default | Limits |
 |---|---|---|

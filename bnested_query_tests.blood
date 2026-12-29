@@ -1,4 +1,4 @@
-namespace nested_query
+namespace bnested_query
 
 priv fn text(s: str) -> Value { .Str(s.clone()) }
 
