@@ -116,7 +116,7 @@ test "a gap in an array fails" {
 }
 
 test "brackets that do not pair up fail" {
-    for key in ["a[", "a]", "a[b", "a[b]]", "a[[b]]", "a[b[c]]", "a[b]c", "a[b]c[d]", "a[b][", "]", "[", "][", "a][b]"] {
+    for key in ["a[", "a]", "a[b", "a[b]]", "a[[b]", "a[[b]]", "a[b[c]]", "a[b]c", "a[b]c[d]", "a[b][", "]", "[", "][", "a][b]"] {
         assert failure("x=1&$key=1") == error(.Brackets, 4)
     }
 }
@@ -148,6 +148,7 @@ test "a broken escape or invalid UTF-8 fails" {
         assert failure("x=1&$bad=a") == error(.Malformed, 4)
         assert failure("x=1&a[$bad]") == error(.Malformed, 4)
     }
+    assert failure("&&a=1&&b=%") == error(.Malformed, 7)
 }
 
 test "a key without a value is empty text" {
@@ -221,6 +222,9 @@ test "the highest array index is limited" {
     // The limit is the same for both notations.
     assert parse("a[]=x&a[]=y", max_index: 1)?.get_view("a").is_some()
     assert failure("a[]=x&a[]=y&a[]=z", max_index: 1) == error(.IndexTooLarge, 12)
+    for query in ["a[0]", "a[]"] { assert parse(query, max_index: 0)? == one("a", .List([text("")])) }
+    // Leading zeros do not count, also in a part that is longer than any `u64`.
+    assert parse("a[0000000000000000000000000]", max_index: 0)? == one("a", .List([text("")]))
 }
 
 // A linear search for each key goes over the timeout.
@@ -240,6 +244,7 @@ test "get_view finds a name and as_str reads text" {
     assert b.as_str() == .Some("c")
     assert b.get_view("b").is_none()
     assert a.get_view("c").is_none()
+    assert parse("ab=1&a=2")?.get_view("a") is .Some(value) && value.as_str() == .Some("2")
     let .Some(d) = tree.get_view("d") else { assert false; return }
     assert d.as_str().is_none()
     assert d.get_view("0").is_none()
@@ -271,68 +276,4 @@ test "a tree that a query can't express fails" {
     assert unwritable(one("a", one("01", text("")))) == format_error(.Name, "a[01]")
     assert unwritable(.Object([("a", text("1")), ("a", text("2"))])) == format_error(.Duplicate, "a")
     assert unwritable(one("x", .Object([("a", text("1")), ("a", text("2"))]))) == format_error(.Duplicate, "x[a]")
-}
-
-const SPECIAL: [str; 16] = ["&", "=", "+", "%", " ", "#", "?", "0", "1", "a", "b", "%5B", "%5D", "\0", "é", "😀"]
-
-/// Text with many of the characters that have a meaning in a query.
-priv fn draw_text(mut t: std.Tape) -> str {
-    let out = ""
-    for _ in 0..t.pick(4) {
-        if t.pick(4) == 3 { out.push(t.utf8(1)) } else { out.push(SPECIAL[t.pick(SPECIAL.len())]) }
-    }
-    out
-}
-
-/// An `Object` that a query can express. Only the top one can be empty.
-priv fn draw_object(mut t: std.Tape, depth: u64) -> Value {
-    let fields: Vec<(str, Value)> = []
-    let seen: Set<str> = Set.new()
-    let count = if depth == 0 { t.pick(5) } else { 1 + t.pick(3) }
-    for _ in 0..count {
-        let name = draw_text(mut t).replace("[", "").replace("]", "")
-        if depth > 0 && (name.is_empty() || is_digits(name)) { name.push("n") }
-        if seen.insert(name.clone()) { fields.push((name, draw_value(mut t, depth + 1))) }
-    }
-    .Object(move fields)
-}
-
-priv fn draw_value(mut t: std.Tape, depth: u64) -> Value {
-    let kind = if depth > 5 { 0 } else { t.pick(4) }
-    if kind == 3 { return draw_object(mut t, depth) }
-    if kind != 2 { return .Str(draw_text(mut t)) }
-    let items: Vec<Value> = []
-    for _ in 0..1 + t.pick(3) { items.push(draw_value(mut t, depth + 1)) }
-    .List(move items)
-}
-
-/// True if the tree can be written and reads back as an equal tree.
-priv fn round_trips(tree: Value) -> bool {
-    let query = format(tree) catch { FormatError { .. } => return false }
-    let again = parse(query) catch { ParseError { .. } => return false }
-    again == tree
-}
-
-test "a tree reads back as it was written" {
-    verify.property(seed: 1, trials: 2000) { mut t =>
-        let tree = draw_object(mut t, 0)
-        t.show("tree", tree)
-        round_trips(tree)
-    }
-}
-
-const PIECES: [str; 14] = ["a", "b", "[", "]", "[]", "[0]", "[1]", "[a]", "&", "&", "=", "%5B", "%", "+"]
-
-test "a query that parses can be written and read back" {
-    let parsed: u64 = 0
-    for seed in 1..=20_000 {
-        let t = std.tape.fresh(seed)
-        let query = ""
-        for _ in 0..t.pick(14) { query.push(PIECES[t.pick(PIECES.len())]) }
-        if (try parse(query)).ok() is .Some(tree) {
-            parsed += 1
-            if !round_trips(tree) { std.test.fail_msg(query) }
-        }
-    }
-    assert parsed > 2000
 }

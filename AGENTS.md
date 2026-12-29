@@ -16,7 +16,7 @@ A Stop hook runs the same commands when `.blood` files have uncommitted changes.
 - Write examples as tests in `examples/*_tests.blood`, each with its own namespace. A `main` that prints needs the `Stdio` capability, and then everyone who installs the library must grant it.
 - The input is untrusted. Fail on a query that breaks a rule, and do not drop or guess data unless an option asks for it. Do not allocate by an array index from the query.
 - Do not use `Map` or `Set` for names from the query in `bnested_query.blood`. Their hash has no secret key, so chosen names can make them slow. `BTreeMap` stays fast.
-- If you add a value or a name that `format` can write, extend `draw_object` and `draw_value` in the tests, so that the property test covers it.
+- `bnested_query_property_tests.blood` compares the library with slow models that are written from the docs. If you change a rule, change its model too, and make sure that the `draw_` functions generate input for it.
 - If you change the behavior, update the doc comments and the README. The README contains a copy of `examples/basic_tests.blood`.
 - If you change `toolchain` in `package.blood`, run `blood pkg update` and add the new checksums to `.github/blood-checksums.txt`.
 - After a change in `.github/`, run `actionlint` and `zizmor .github`.
