@@ -226,7 +226,7 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
 pub fn format(tree: Value) -> str fails { FormatError } {
     let .Object(fields) = tree else { fail FormatError { kind: .NotObject, key: "" } }
     let out = ""
-    write_fields(mut out, .None, 0, fields)?
+    write_fields(mut out, true, 0, fields)?
     out
 }
 
@@ -439,14 +439,15 @@ priv fn write_value(mut out: str, first: u64, value: Value) fails { FormatError 
             std.url.encode_component(mut out, text)
         },
         .List(items) => {
-            let key: str = out[start..].clone()
-            if items.is_empty() { fail FormatError { kind: .Empty, key } }
+            if items.is_empty() { fail FormatError { kind: .Empty, key: out[start..].clone() } }
+            let end = out.len()
+            let key = ""
             let plain = true
             for item in items {
                 if !(item is .Str(_)) { plain = false }
             }
             for i in 0..items.len() {
-                if i > 0 { start = next_key(mut out, key) }
+                if i > 0 { start = next_key(mut out, mut key, first, end) }
                 out.push("[")
                 if !plain { out.push_u64(i) }
                 out.push("]")
@@ -454,33 +455,37 @@ priv fn write_value(mut out: str, first: u64, value: Value) fails { FormatError 
             }
         },
         .Object(fields) => {
-            let key: str = out[start..].clone()
-            if fields.is_empty() { fail FormatError { kind: .Empty, key } }
-            write_fields(mut out, .Some(key), start, fields)?
+            if fields.is_empty() { fail FormatError { kind: .Empty, key: out[start..].clone() } }
+            write_fields(mut out, false, start, fields)?
         },
     }
 }
 
-/// Starts the next parameter, and returns where its key starts.
-priv fn next_key(mut out: str, key: str) -> u64 {
+/// Starts the next parameter with the key at `out[first..end]`, and returns where it starts. `key` keeps
+/// the copy for the parameters after it. It is made this late because one for each level of a deep tree
+/// would use much memory.
+priv fn next_key(mut out: str, mut key: str, first: u64, end: u64) -> u64 {
+    if key.is_empty() { key = out[first..end].clone() }
     out.push("&")
     let start = out.len()
     out.push(key)
     start
 }
 
-/// Writes the values of an `Object`. `parent` is its key, or `.None` at the top. That key is already at
-/// the end of `out`, from `first`.
-priv fn write_fields(mut out: str, parent: Option<str>, first: u64, fields: Vec<(str, Value)>) fails { FormatError } {
+/// Writes the values of an `Object`. Its key is already at the end of `out`, from `first`, and empty
+/// at the top.
+priv fn write_fields(mut out: str, top: bool, first: u64, fields: Vec<(str, Value)>) fails { FormatError } {
     let start = first
+    let end = out.len()
+    let key = ""
     let repeated = first_repeat(fields)
     for i in 0..fields.len() {
-        if i > 0 { start = next_key(mut out, parent ?? "") }
+        if i > 0 { start = next_key(mut out, mut key, first, end) }
         let name: view str = fields[i].0
-        if parent.is_some() { out.push("[") }
+        if !top { out.push("[") }
         std.url.encode_component(mut out, name)
-        if parent.is_some() { out.push("]") }
-        if has_bracket(name) || (parent.is_some() && (name.is_empty() || is_digits(name))) {
+        if !top { out.push("]") }
+        if has_bracket(name) || (!top && (name.is_empty() || is_digits(name))) {
             fail FormatError { kind: .Name, key: out[start..].clone() }
         }
         if i == repeated { fail FormatError { kind: .Duplicate, key: out[start..].clone() } }

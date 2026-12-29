@@ -300,10 +300,24 @@ test "the first repeated name fails among few and many" {
     for n in [31u64, 32, 33, 100] {
         let fields = [("k$i", text("")) for i in 0..n - 2]
         assert format(.Object(fields.clone()))?.starts_with("k0=")
-        fields.push(("k9", text("")))
-        fields.push(("k1", text("")))
-        assert unwritable(.Object(move fields)) == format_error(.Duplicate, "k9")
+        for (a, b) in [("k9", "k1"), ("k1", "k9")] {
+            let more = fields.clone()
+            more.push((a.clone(), text("")))
+            more.push((b.clone(), text("")))
+            assert unwritable(.Object(move more)) == format_error(.Duplicate, a)
+        }
     }
+}
+
+test "format does not copy a long key for each level" {
+    let tree = one("b", text(""))
+    for i in 0..500 { tree = if i % 2 == 0 { .List([tree]) } else { one("b", tree) } }
+    tree = one(std.text.repeat("a", 100_000), move tree)
+    let before = std.perf.heap_bytes()
+    let query = format(tree)?
+    let used = std.perf.heap_bytes() - before
+    assert query.len() == 100_000 + 251 * "[b]".len() + 250 * "[0]".len() + "=".len()
+    assert used < 1_000_000
 }
 
 /// The message of a query that must fail.
