@@ -13,7 +13,7 @@ A Blood library that reads a query string with nested keys, such as `filter[stat
 blood pkg add github:ueberBrot/bnested_query@v0.0.1
 ```
 
-You need Blood 0.0.26. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
+You need Blood 0.0.27. The library has no dependencies and needs no capabilities. It is tested on macOS and Linux, but not on Windows.
 
 ## Example
 
