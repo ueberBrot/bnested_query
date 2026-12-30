@@ -449,14 +449,19 @@ test "each short query is read as in the slow model" {
 }
 
 test "every tree from parse can be written and read back" {
+    let seen = verify.ReachTracker.new()
     verify.property(seed: 2, trials: 5000) { mut t =>
         let query = draw_query(mut t)
         t.show("query", query)
         match try parse(query, no_limits(.List)) {
-            .Ok(tree) => (try parse(format(tree) catch { FormatError { .. } => return false }, no_limits())).ok() == .Some(tree),
+            .Ok(tree) => {
+                if tree != .Object([]) { seen.reachable("tree that is not empty") }
+                (try parse(format(tree) catch { FormatError { .. } => return false }, no_limits())).ok() == .Some(tree)
+            },
             .Err(_) => true,
         }
     }
+    assert_seen(seen, ["tree that is not empty"], 1000)
 }
 
 // The model of `format`

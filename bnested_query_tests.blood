@@ -195,6 +195,14 @@ test "a very deep key does not overflow the stack" {
     assert parse(query, max_depth: 100_000)?.get_view("a").is_some()
 }
 
+test "a tree just below 1000 levels does not overflow the stack" {
+    let query = "${deep_key(999)}="
+    let tree = parse(query, max_depth: 999)?
+    assert format(tree)? == query
+    assert tree == parse(query, max_depth: 999)?
+    assert "$tree".count("Object") == 1000
+}
+
 test "the number of parameters is limited" {
     let query = ""
     for i in 0..1000 { query.push("&&a$i") }
@@ -363,9 +371,12 @@ priv fn parse_message(query: str, options: Options = .{}) -> str {
     "$error"
 }
 
-test "a parse error says where it is, and what is allowed" {
-    for query in ["x=1&a=%zz", "x=1&a[b=1", "x=1&x=2", "x=1&x[b]=2", "x=1&a[2]=2"] {
-        assert parse_message(query).contains("at byte 4")
+test "a parse error says what is wrong, where, and what is allowed" {
+    for (query, problem) in [("x=1&a=%zz", "broken percent escape"), ("x=1&a[b=1", "misplaced bracket"), ("x=1&x=2", "repeated key"),
+        ("x=1&x[b]=2", "does not fit an earlier key"), ("x=1&a[2]=2", "missing array index")] {
+        let message = parse_message(query)
+        assert message.contains(problem)
+        assert message.contains("at byte 4")
     }
     assert parse_message("x=1&a[b][c]=2", max_depth: 1).ends_with("at byte 4; the option `max_depth` allows 1")
     assert parse_message("x&y&z", max_params: 2).ends_with("at byte 4; the option `max_params` allows 2")
@@ -378,11 +389,13 @@ priv fn format_message(tree: Value) -> str {
     "$error"
 }
 
-test "a format error says at which level, but has no name from the tree" {
+test "a format error says what is wrong and at which level, but has no name from the tree" {
     assert format_message(text("a")).contains("not an `Object`")
     let twice: Value = .Object([("secret", text("1")), ("secret", text("2"))])
-    for (tree, level) in [(one("secret", .List([])), 1u64), (one("a", twice), 2), (one("a", .List([one("[secret]", text(""))])), 3)] {
+    for (tree, level, problem) in [(one("secret", .List([])), 1u64, "empty `List` or `Object`"), (one("a", twice), 2, "twice"),
+        (one("a", .List([one("[secret]", text(""))])), 3, "can't contain `[` or `]`")] {
         let message = format_message(tree)
+        assert message.contains(problem)
         assert message.contains("at level $level ")
         assert !message.contains("secret")
     }
