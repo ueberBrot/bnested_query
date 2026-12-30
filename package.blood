@@ -1,7 +1,7 @@
 Package {
     name: "bnested_query"
     version: "0.0.1"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
 }
