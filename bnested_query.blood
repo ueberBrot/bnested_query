@@ -162,7 +162,7 @@ priv struct Node {
     /// The index in an array. 0 for a name.
     index: u64 = 0,
     value: Value = .Str(""),
-    /// The number of children. For a text, how many values came after the first.
+    /// The number of children. For a text with `repeated: .List`, how many values came after the first.
     count: u64 = 0,
     /// The newest child, and the next older child of the same parent. 0 is none.
     last: u64 = 0,
