@@ -23,11 +23,11 @@ namespace examples.basic
 test "read a filter and a list of ids" {
     let query = bnested_query.parse("filter[status]=open&ids[]=1&ids[]=2")?
 
-    let .Some(filter) = query.get_view("filter") else { assert false; return }
-    let .Some(status) = filter.get_view("status") else { assert false; return }
+    let assert .Some(filter) = query.get_view("filter")
+    let assert .Some(status) = filter.get_view("status")
     assert status.as_str() == .Some("open")
 
-    let .Some(.List(ids)) = query.get_view("ids") else { assert false; return }
+    let assert .Some(.List(ids)) = query.get_view("ids")
     assert ids.len() == 2
 
     assert bnested_query.format(query)? == "filter[status]=open&ids[]=1&ids[]=2"

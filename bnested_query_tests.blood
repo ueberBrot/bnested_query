@@ -299,13 +299,13 @@ test "a broken escape fails before later mistakes, but after the limit of parame
 test "get_view finds a name and as_str reads text" {
     let tree = parse("a[b]=c&d[]=e")?
     assert tree.as_str().is_none()
-    let .Some(a) = tree.get_view("a") else { assert false; return }
-    let .Some(b) = a.get_view("b") else { assert false; return }
+    let assert .Some(a) = tree.get_view("a")
+    let assert .Some(b) = a.get_view("b")
     assert b.as_str() == .Some("c")
     assert b.get_view("b").is_none()
     assert a.get_view("c").is_none()
     assert parse("ab=1&a=2")?.get_view("a") is .Some(value) && value.as_str() == .Some("2")
-    let .Some(d) = tree.get_view("d") else { assert false; return }
+    let assert .Some(d) = tree.get_view("d")
     assert d.as_str().is_none()
     assert d.get_view("0").is_none()
     assert text("").as_str() == .Some("")
