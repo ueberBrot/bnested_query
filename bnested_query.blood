@@ -162,7 +162,7 @@ priv struct Node {
     /// The index in an array. 0 for a name.
     index: u64 = 0,
     value: Value = .Str(""),
-    /// The number of children. For a text, how many values came after the first.
+    /// The number of children. For a text with `repeated: .List`, how many values came after the first.
     count: u64 = 0,
     /// The newest child, and the next older child of the same parent. 0 is none.
     last: u64 = 0,
@@ -210,7 +210,7 @@ pub fn parse(query: str, options: Options = .{}) -> Value fails { ParseError } {
     build(move nodes)?
 }
 
-/// Whether a query has only a few parameters and no brackets. `%5B` and `%5D` are brackets too.
+/// Whether a query is sure to have few parameters and no brackets. Any `%5` can be `%5B` or `%5D`.
 priv fn is_flat(query: str) -> bool {
     !query.contains("[") && !query.contains("]") && !query.contains("%5") && query.count("&") < FEW
 }
@@ -431,11 +431,10 @@ priv fn after_gap(nodes: Vec<Node>, parent: u64) -> u64 {
         items.push((nodes[child].index, nodes[child].at))
         child = nodes[child].prev
     }
-    items.sort_by { a, b => a.0.cmp(b.0) }
-    for i in 0..items.len() {
-        if items[i].0 != i { return items[i].1 }
-    }
-    0
+    items.sort()
+    let i: u64 = 0
+    while items[i].0 == i { i += 1 }
+    items[i].1
 }
 
 /// Writes a value. Its key is already at the end of `out`, from `first`. If the value needs more
@@ -451,10 +450,7 @@ priv fn write_value(mut out: str, first: u64, value: Value) fails { FormatError 
             if items.is_empty() { fail FormatError { kind: .Empty, key: out[start..].clone() } }
             let end = out.len()
             let key = ""
-            let plain = true
-            for item in items {
-                if !(item is .Str(_)) { plain = false }
-            }
+            let plain = items.all { item => item is .Str(_) }
             for i in 0..items.len() {
                 if i > 0 { start = next_key(mut out, mut key, first, end) }
                 out.push("[")
@@ -494,16 +490,12 @@ priv fn write_fields(mut out: str, top: bool, first: u64, fields: Vec<(str, Valu
         if !top { out.push("[") }
         std.url.encode_component(mut out, name)
         if !top { out.push("]") }
-        if has_bracket(name) || (!top && is_digits(name)) {
+        if next_bracket(name, 0) < name.len() || (!top && is_digits(name)) {
             fail FormatError { kind: .Name, key: out[start..].clone() }
         }
         if i == repeated { fail FormatError { kind: .Duplicate, key: out[start..].clone() } }
         write_value(mut out, start, fields[i].1)?
     }
-}
-
-priv fn has_bracket(name: str) -> bool {
-    next_bracket(name, 0) < name.len()
 }
 
 /// Checks the last byte first, because names like `a1` and `a2` differ there. With 20 names, that makes

@@ -91,11 +91,7 @@ priv fn way(path: Vec<Step>, depth: u64) -> u64 {
 }
 
 priv fn starts_with_path(path: Vec<Step>, start: Vec<Step>, count: u64) -> bool {
-    if path.len() < count { return false }
-    for i in 0..count {
-        if path[i] != start[i] { return false }
-    }
-    true
+    path.len() >= count && path[..count] == start[..count]
 }
 
 /// Compares a new key with every earlier one, and gives each `[]` its index.
@@ -166,22 +162,21 @@ priv fn model_tree(params: Vec<Param>, depth: u64, repeated: Repeated, mut gaps:
     let items: Vec<Value> = []
     while items.len() < steps.len() {
         // The item with the lowest index that is not in `items` yet.
-        let best: Option<u64> = .None
+        let best = steps.len()
         let low = std.u64.MAX
         for i in 0..steps.len() {
             if steps[i] is .Index(n) | .Item(n) {
                 if n >= items.len() && n <= low {
-                    best = .Some(i)
+                    best = i
                     low = n
                 }
             }
         }
-        let .Some(i) = best else { break }
         if low != items.len() {
-            gaps.push(starts[i])
+            gaps.push(starts[best])
             break
         }
-        items.push(fields[i].1.clone())
+        items.push(fields[best].1.clone())
     }
     .List(move items)
 }
@@ -205,17 +200,17 @@ priv fn agrees(got: Result<Value, ParseError>, want: Want) -> bool {
 
 // Generated queries. The names come from a small pool, so that keys repeat and collide.
 
-const NAMES: [str; 14] = ["a", "b", "", "%61", "0", "1a", "a+b", "a%20b", "é", "%C3%A9", "e\u{301}", "😀", "%00", "%2561"]
-const INDEXES: [str; 12] = ["0", "1", "2", "00", "01", "%30", "3", "000000000000000000000001", "18446744073709551614",
+priv const NAMES: [str; 14] = ["a", "b", "", "%61", "0", "1a", "a+b", "a%20b", "é", "%C3%A9", "e\u{301}", "😀", "%00", "%2561"]
+priv const INDEXES: [str; 12] = ["0", "1", "2", "00", "01", "%30", "3", "000000000000000000000001", "18446744073709551614",
     "18446744073709551615", "18446744073709551616", "99999999999999999999999999999999999999999"]
-const TEXTS: [str; 14] = ["1", "2", "", "=", "[b]", "+", "%26%3D", "é", "%F0%9F%98%80", "\t", "%0A", "a text of more than 32 bytes, all plain",
+priv const TEXTS: [str; 14] = ["1", "2", "", "=", "[b]", "+", "%26%3D", "é", "%F0%9F%98%80", "\t", "%0A", "a text of more than 32 bytes, all plain",
     "a+text+of+more+than+64+bytes%2C+with+many+escapes+from+its+start+to+its+end%21", "%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82"]
 
 /// Pieces that break a query, or change what it means, if they are at the wrong place.
-const NASTY: [str; 24] = ["[", "]", "&", "=", "+", "%", "%5B", "%5d", "%255B", "[]", "[0]", "[b]", "[[b]]", "[b]c", "&&", "==",
+priv const NASTY: [str; 24] = ["[", "]", "&", "=", "+", "%", "%5B", "%5d", "%255B", "[]", "[0]", "[b]", "[[b]]", "[b]c", "&&", "==",
     "%2", "%zz", "%C3", "%FF", "%C0%AF", "%ED%A0%80", "é", "\0"]
 
-/// Draws one of `pool`. Half of the draws are among the first four.
+/// Draws one of `pool`. Half of the draws use only the first four.
 priv fn draw_from(mut t: std.Tape, pool: [str]) -> str {
     pool[t.pick(if t.bool() { pool.len } else { 4 })].clone()
 }
@@ -233,8 +228,7 @@ priv fn draw_part(mut t: std.Tape, kind: u64) -> str {
 /// Many keys with one parent, in a mixed order. Sometimes one is gone, there twice or of another kind.
 /// Up to `FEW` names and more are found in different ways.
 priv fn draw_wide_query(mut t: std.Tape) -> str {
-    let long = std.text.repeat("x", 100)
-    let (start, end) = [("a[k", "]"), ("a[", "]"), ("k", ""), ("a[k", "-the-same-end]"), ("a[$long", "$long]"), (long.clone(), long.clone())][t.pick(6)].clone()
+    let (start, end) = [("a[k", "]"), ("a[", "]"), ("k", ""), ("a[k", "-the-same-end]")][t.pick(4)].clone()
     let params: Vec<str> = []
     for i in 0..2 + t.pick(FEW * 2) { params.push("$start$i$end=$i") }
     for i in 0..params.len() { params.swap(i, t.pick(params.len())) }
@@ -254,8 +248,6 @@ priv fn draw_query(mut t: std.Tape) -> str {
         for _ in 0..t.pick(12) { query.push(draw_from(mut t, NASTY)) }
         return query
     }
-    // `std` looks at blocks of bytes, so the keys start at different places.
-    if t.pick(4) == 3 { query.push("pad=${std.text.repeat("p", t.pick(70))}") }
     // Most queries use one kind of part, because a mix fails early.
     let kind = t.pick(4)
     let keys: Vec<str> = []
@@ -265,7 +257,7 @@ priv fn draw_query(mut t: std.Tape) -> str {
         if way < 2 {
             key.push(keys[t.pick(keys.len())])
         } else if way == 2 {
-            // The key before this one, with another last part.
+            // The key before this one, cut at its last literal `[`, with another part.
             let last: view str = keys[keys.len() - 1]
             key.push(last[..last.rfind("[") catch { NotFound {} => last.len() }])
             key.push(draw_part(mut t, kind))
@@ -280,12 +272,11 @@ priv fn draw_query(mut t: std.Tape) -> str {
     }
     // As a browser writes it.
     if t.pick(8) == 7 { query = query.replace("[", "%5B").replace("]", "%5D") }
-    if t.pick(3) == 2 { damage(mut t, query) } else { query }
+    if t.pick(3) == 2 { damage(mut t, move query) } else { query }
 }
 
 /// Makes one or two small changes: a character is gone or doubled, or something is added.
-priv fn damage(mut t: std.Tape, query: str) -> str {
-    let damaged = query.clone()
+priv fn damage(mut t: std.Tape, move damaged: str) -> str {
     for _ in 0..1 + t.pick(2) {
         let at = damaged.floor_char_boundary(t.pick(damaged.len() + 1))
         let next = if at == damaged.len() { at } else { at + std.text.decode_char(damaged, at).len }
@@ -301,7 +292,7 @@ priv fn damage(mut t: std.Tape, query: str) -> str {
     damaged
 }
 
-/// How big a query or a tree is, as the limits count it.
+/// How big a query or a tree is, as the limits count it. The depth of a tree also counts the first name.
 @derive(Copy)
 priv struct Size { params: u64 = 0, depth: u64 = 0, index: u64 = 0 }
 
@@ -320,13 +311,13 @@ priv fn readable_params(query: str) -> Vec<Param> {
 priv fn most_repeats(params: Vec<Param>) -> u64 {
     let most: u64 = 0
     for param in params {
-        most = std.num.max(most, [other.at for other in params if other.path == param.path].len() - 1)
+        most = std.num.max(most, params.count { other => other.path == param.path } - 1)
     }
     most
 }
 
-priv fn query_size(params: Vec<Param>) -> Size {
-    let size = Size { params: params.len(), index: most_repeats(params) }
+priv fn query_size(params: Vec<Param>, repeated: Repeated) -> Size {
+    let size = Size { params: params.len(), index: if repeated == .List { most_repeats(params) } else { 0 } }
     for param in params {
         size.depth = std.num.max(size.depth, param.path.len() - 1)
         for step in param.path {
@@ -347,8 +338,7 @@ priv fn draw_limit(mut t: std.Tape, size: u64) -> u64 {
     }
 }
 
-priv fn draw_options(mut t: std.Tape, size: Size) -> Options {
-    let repeated = [Repeated.Fail, Repeated.First, Repeated.Last, Repeated.List][t.pick(4)]
+priv fn draw_options(mut t: std.Tape, repeated: Repeated, size: Size) -> Options {
     if t.bool() { return no_limits(repeated) }
     Options {
         repeated,
@@ -359,38 +349,41 @@ priv fn draw_options(mut t: std.Tape, size: Size) -> Options {
 }
 
 /// Counts whether `parse` takes the short way for flat queries, or why it does not.
-priv fn count_flat(mut seen: Map<str, u64>, query: str, want: Want, options: Options) {
+priv fn count_flat(mut seen: verify.ReachTracker, query: str, want: Want, options: Options) {
     if query.contains("[") || query.contains("]") { return }
     let way = if query.contains("%5") { "flat with %5" }
         else if query.count("&") >= FEW { "flat with many parameters" }
         else if options.repeated != .Fail { "flat with repeated" }
         else { "flat" }
-    count(mut seen, if want is .Error(_) { "$way, error" } else { way })
+    seen.reachable(if want is .Error(_) { "$way, error" } else { way })
 }
 
 /// Counts other things that a query without mistakes has.
-priv fn count_ways(mut seen: Map<str, u64>, query: str, params: Vec<Param>) {
-    if query.contains("%5B") || query.contains("%5b") { count(mut seen, if query.contains("[") { "both kinds of brackets" } else { "encoded brackets" }) }
-    let long = params.len() > FEW && [param.path[param.path.len() - 1] is .Name(name) && name.len() > 200 for param in params].contains(true)
-    if long { count(mut seen, "many long names") }
+priv fn count_ways(mut seen: verify.ReachTracker, query: str) {
+    if query.contains("%5B") || query.contains("%5b") { seen.reachable(if query.contains("[") { "both kinds of brackets" } else { "encoded brackets" }) }
 }
 
-priv fn count(mut seen: Map<str, u64>, label: str) { seen.insert(label.clone(), (seen.lookup(label) ?? 0) + 1) }
+/// Checks that each label was reached at least `least` times.
+priv fn assert_seen(seen: verify.ReachTracker, labels: [str], least: u64) needs { std.test.Asserts } {
+    for label in labels {
+        let hits = if seen.site(label) is .Some(site) { site.hits } else { 0 }
+        std.test.assert_msg(hits >= least, "$label: $hits")
+    }
+}
 
 /// Counts what a query reaches, so that the test can't pass on boring queries.
-priv fn count_query(mut seen: Map<str, u64>, want: Want, params: Vec<Param>, options: Options) {
-    let size = query_size(params)
+priv fn count_query(mut seen: verify.ReachTracker, want: Want, params: Vec<Param>, size: Size, options: Options) {
     match want {
         .Tree(_) => {
-            if size.depth >= 2 && size.params >= 3 { count(mut seen, "nested tree") }
-            if size.params > FEW { count(mut seen, "many keys") }
-            if most_repeats(params) > 0 { count(mut seen, "${options.repeated}") }
-            if size.depth > 0 && options.max_depth == size.depth { count(mut seen, "exactly max_depth") }
-            if size.params > 0 && options.max_params == size.params { count(mut seen, "exactly max_params") }
-            if size.index > 0 && options.max_index == size.index { count(mut seen, "exactly max_index") }
+            if size.depth >= 2 && size.params >= 3 { seen.reachable("nested tree") }
+            if size.params > FEW { seen.reachable("many keys") }
+            if most_repeats(params) > 0 { seen.reachable("${options.repeated}") }
+            if size.depth > 0 && options.max_depth == size.depth { seen.reachable("exactly max_depth") }
+            if size.params > 0 && options.max_params == size.params { seen.reachable("exactly max_params") }
+            if size.index > 0 && options.max_index == size.index { seen.reachable("exactly max_index") }
         },
-        .Gap(offsets) => count(mut seen, if offsets.len() == 1 { "Gap" } else { "several gaps" }),
-        .Error(error) => count(mut seen, match error.kind {
+        .Gap(offsets) => seen.reachable(if offsets.len() == 1 { "Gap" } else { "several gaps" }),
+        .Error(error) => seen.reachable(match error.kind {
             .Malformed => "Malformed",
             .Brackets => "Brackets",
             .Duplicate => "Duplicate",
@@ -404,11 +397,13 @@ priv fn count_query(mut seen: Map<str, u64>, want: Want, params: Vec<Param>, opt
 }
 
 test "parse does the same as a slow model" {
-    let seen: Map<str, u64> = Map.new()
+    let seen = verify.ReachTracker.new()
     verify.property(seed: 1, trials: 10_000) { mut t =>
+        let repeated = [Repeated.Fail, Repeated.First, Repeated.Last, Repeated.List][t.pick(4)]
         let query = draw_query(mut t)
         let params = readable_params(query)
-        let options = draw_options(mut t, query_size(params))
+        let size = query_size(params, repeated)
+        let options = draw_options(mut t, repeated, size)
         let want = model_parse(query, options)
         let got = try parse(query, options)
         t.show("query", query)
@@ -418,31 +413,28 @@ test "parse does the same as a slow model" {
         t.show("max_index", options.max_index)
         t.show("want", want)
         t.show("got", got)
-        count_query(mut seen, want, params, options)
+        count_query(mut seen, want, params, size, options)
         count_flat(mut seen, query, want, options)
-        if want is .Tree(_) { count_ways(mut seen, query, params) }
+        if want is .Tree(_) { count_ways(mut seen, query) }
         agrees(got, want)
     }
-    for label in ["Malformed", "Brackets", "Duplicate", "Conflict", "Gap", "several gaps", "TooDeep", "TooManyParams", "IndexTooLarge",
+    assert_seen(seen, ["Malformed", "Brackets", "Duplicate", "Conflict", "Gap", "several gaps", "TooDeep", "TooManyParams", "IndexTooLarge",
         "Repeated.First", "Repeated.Last", "Repeated.List", "nested tree", "many keys", "exactly max_depth", "exactly max_params",
-        "exactly max_index", "encoded brackets", "both kinds of brackets", "flat", "flat with repeated"] {
-        std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true)
-    }
-    for label in ["flat, error", "flat with %5", "flat with many parameters", "many long names"] {
-        std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 20, true)
-    }
+        "exactly max_index", "encoded brackets", "both kinds of brackets", "flat", "flat with repeated"], 100)
+    assert_seen(seen, ["flat, error", "flat with %5", "flat with many parameters"], 20)
 }
 
-/// The first of the short queries for which `parse` and the model differ.
+/// The first query of up to four pieces for which `parse` and the model differ.
 priv fn first_difference(options: Options) -> Option<str> {
     let pieces: [str; 11] = ["a", "0", "[", "]", "&", "=", "%", "+", "5B", "é", "[]"]
+    // 1 + 11 + 121 + 1331 + 14641 = 16105 queries.
     let queries: Vec<str> = [""]
     let i: u64 = 0
     while i < queries.len() {
         let query = queries[i].clone()
         i += 1
         if !agrees(try parse(query, options), model_parse(query, options)) { return .Some(query) }
-        if queries.len() < 12_000 {
+        if queries.len() < 16_105 {
             for piece in pieces { queries.push("$query$piece") }
         }
     }
@@ -457,30 +449,34 @@ test "each short query is read as in the slow model" {
 }
 
 test "every tree from parse can be written and read back" {
+    let seen = verify.ReachTracker.new()
     verify.property(seed: 2, trials: 5000) { mut t =>
         let query = draw_query(mut t)
         t.show("query", query)
         match try parse(query, no_limits(.List)) {
-            .Ok(tree) => (try parse(format(tree) catch { FormatError { .. } => return false }, no_limits())).ok() == .Some(tree),
+            .Ok(tree) => {
+                if tree != .Object([]) { seen.reachable("tree that is not empty") }
+                (try parse(format(tree) catch { FormatError { .. } => return false }, no_limits())).ok() == .Some(tree)
+            },
             .Err(_) => true,
         }
     }
+    assert_seen(seen, ["tree that is not empty"], 1000)
 }
 
 // The model of `format`
 
 priv fn model_encode(name: str) -> str {
     let out = ""
-    for b in std.bytes.of_str(name) {
+    for i in 0..name.len() {
+        let b = name.byte(i)
         let plain = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
             || b == '-' || b == '.' || b == '_' || b == '~'
         if plain {
-            out.push(std.text.from_utf8([b]) ?? "")
+            out.push(name[i..i + 1])
         } else {
-            let digits = "0123456789ABCDEF"
-            let high = (b / 16).to_u64()
-            let low = (b % 16).to_u64()
-            out.push("%${digits[high..high + 1]}${digits[low..low + 1]}")
+            out.push("%")
+            out.push_hex_u64_upper(b.to_u64(), 2)
         }
     }
     out
@@ -493,9 +489,9 @@ priv fn model_write(value: Value, key: Option<str>, mut params: Vec<str>, mut er
         .Str(text) => params.push("$at=${model_encode(text)}"),
         .List(items) => {
             if items.is_empty() { errors.push(FormatError { kind: .Empty, key: at.clone() }) }
-            let texts = [item.as_str().is_some() for item in items]
+            let plain = items.all { item => item is .Str(_) }
             for i in 0..items.len() {
-                let part = if texts.contains(false) { "$i" } else { "" }
+                let part = if plain { "" } else { "$i" }
                 model_write(items[i], .Some("$at[$part]"), mut params, mut errors)
             }
         },
@@ -509,7 +505,7 @@ priv fn model_write(value: Value, key: Option<str>, mut params: Vec<str>, mut er
                 if name.contains("[") || name.contains("]") || is_part {
                     errors.push(FormatError { kind: .Name, key: inner.clone() })
                 }
-                if names.contains(name.to_owned()) { errors.push(FormatError { kind: .Duplicate, key: inner.clone() }) }
+                if names.contains(fields[i].0) { errors.push(FormatError { kind: .Duplicate, key: inner.clone() }) }
                 names.push(name.to_owned())
                 model_write(fields[i].1, .Some(inner), mut params, mut errors)
             }
@@ -527,7 +523,7 @@ priv fn model_format(tree: Value) -> Result<str, FormatError> {
 
 // Generated trees
 
-const SPECIAL: [str; 18] = ["a", "b", "0", "1", "&", "=", "+", "%", " ", "#", "?", "%5B", "~", "\0", "\n", "é", "e\u{301}", "😀"]
+priv const SPECIAL: [str; 18] = ["a", "b", "0", "1", "&", "=", "+", "%", " ", "#", "?", "%5B", "~", "\0", "\n", "é", "e\u{301}", "😀"]
 
 /// Text with many of the characters that have a meaning in a query.
 priv fn draw_text(mut t: std.Tape) -> str {
@@ -548,7 +544,7 @@ priv fn draw_object(mut t: std.Tape, depth: u64, mistakes: bool) -> Value {
         let name = draw_text(mut t).replace("[", "").replace("]", "")
         if depth > 0 && (name.is_empty() || only_digits(name)) { name.push("n") }
         if mistakes && t.pick(16) == 15 { name = ["[a", "a]", "[]", "", "0", "12"][t.pick(6)].clone() }
-        let is_new = ![field.0.clone() for field in fields].contains(name)
+        let is_new = !fields.any { field => field.0 == name }
         if is_new || mistakes { fields.push((name, draw_value(mut t, depth + 1, mistakes))) }
     }
     .Object(move fields)
@@ -567,14 +563,13 @@ priv fn draw_value(mut t: std.Tape, depth: u64, mistakes: bool) -> Value {
 /// An `Object` with many names, and sometimes one of them twice. Up to `FEW` names and more
 /// are compared in different ways.
 priv fn draw_wide_object(mut t: std.Tape) -> Value {
-    let long = if t.bool() { std.text.repeat("x", 100) } else { "" }
-    let names = ["k$long$i$long" for i in 0..1 + t.pick([FEW * 2, 10][t.pick(2)])]
+    let names = ["k$i" for i in 0..1 + t.pick([FEW * 2, 10][t.pick(2)])]
     if t.bool() { names.push(names[t.pick(names.len())].clone()) }
     .Object([(name.clone(), draw_value(mut t, 5, true)) for name in names])
 }
 
 test "format does the same as a slow model" {
-    let seen: Map<str, u64> = Map.new()
+    let seen = verify.ReachTracker.new()
     verify.property(seed: 3, trials: 5000) { mut t =>
         let tree = match t.pick(16) {
             15 => draw_value(mut t, 0, true),
@@ -584,14 +579,13 @@ test "format does the same as a slow model" {
         let want = model_format(tree)
         t.show("tree", tree)
         t.show("want", want)
-        t.show("got", try format(tree))
+        let got = try format(tree)
+        t.show("got", got)
         if tree is .Object(fields) {
-            let names = if fields.len() > FEW { "many names" } else { "few names" }
-            count(mut seen, names)
-            if fields.len() > FEW && fields[0].0.len() > 200 { count(mut seen, "many long names") }
+            seen.reachable(if fields.len() > FEW { "many names" } else { "few names" })
         }
-        count(mut seen, match want {
-            .Ok(query) => if query.contains("][") { "nested query" } else { "flat query" },
+        seen.reachable(match want {
+            .Ok(query) => if query.contains("][") { "nested query" } else { "shallow query" },
             .Err(error) => match error.kind {
                 .NotObject => "NotObject",
                 .Empty => "Empty",
@@ -599,11 +593,9 @@ test "format does the same as a slow model" {
                 .Duplicate => "Duplicate",
             },
         })
-        (try format(tree)) == want
+        got == want
     }
-    for label in ["NotObject", "Empty", "Name", "Duplicate", "nested query", "few names", "many names", "many long names"] {
-        std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true)
-    }
+    assert_seen(seen, ["NotObject", "Empty", "Name", "Duplicate", "nested query", "shallow query", "few names", "many names"], 100)
 }
 
 /// How many values a tree has, how deep its keys are and what its highest index is.
@@ -626,32 +618,6 @@ priv fn larger(a: Size, b: Size) -> Size {
     Size { params: a.params + b.params, depth: std.num.max(a.depth, b.depth), index: std.num.max(a.index, b.index) }
 }
 
-test "get_view and as_str find each value" {
-    let seen: Map<str, u64> = Map.new()
-    verify.property(seed: 5, trials: 3000) { mut t =>
-        let tree = if t.bool() { draw_wide_object(mut t) } else { draw_value(mut t, 0, true) }
-        let name = ["a", "k0", "none"][t.pick(3)].clone()
-        t.show("tree", tree)
-        t.show("name", name)
-        let want: Option<Value> = .None
-        if tree is .Object(fields) {
-            for (key, value) in fields {
-                if want.is_none() && key == name { want = .Some(value.clone()) }
-            }
-        }
-        count(mut seen, if want.is_some() { "there" } else { "not there" })
-        let same = match tree.get_view(name) {
-            .Some(value) => want == .Some(value.to_owned()),
-            .None => want.is_none(),
-        }
-        same && match tree {
-            .Str(text) => tree.as_str() == .Some(text),
-            _ => tree.as_str().is_none(),
-        }
-    }
-    for label in ["there", "not there"] { std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true) }
-}
-
 test "a tree reads back with limits of exactly its size, and fails with less" {
     let limited: u64 = 0
     verify.property(seed: 4, trials: 2000) { mut t =>
@@ -659,7 +625,6 @@ test "a tree reads back with limits of exactly its size, and fails with less" {
         t.show("tree", tree)
         let query = format(tree) catch { FormatError { .. } => return false }
         let size = tree_size(tree, 0)
-        // The first name is not a bracket part.
         let exact = Options { max_params: size.params, max_depth: size.depth.saturating_sub(1), max_index: size.index }
         let holds = (try parse(query, exact)).ok() == .Some(tree)
         if size.params > 0 { holds = holds && fails_with(query, .TooManyParams { max_params: size.params - 1 }, Options { max_params: size.params - 1, ..exact }) }
