@@ -66,7 +66,7 @@ pub fn Value.as_str(value: Value) -> Option<view str>
 
 - Pass the query without the leading `?`. The result is always an `Object`. It is empty for an empty query.
 - Names keep the order in which they first appear. Values are always text.
-- Keys and values are decoded as in the `http` package: `%XX` is a byte and `+` is a space. `%5B` and `%5D` in a key are brackets too.
+- Keys and values are decoded: `%XX` is a byte and `+` is a space. `%5B` and `%5D` in a key are brackets too.
 - A key without `=` has the value `""`. Empty parameters, as in `a=1&&b=2`, are skipped. The first name can be empty: `=1` gives `{"": "1"}`.
 
 A query that breaks a rule fails as a whole. `ParseError` has a `kind` and the byte offset `at` where the parameter starts. If several arrays have a gap, `at` is in one of them, not always the first. For a limit, `kind` has the value of the limit too.
@@ -105,7 +105,7 @@ Pass a limit to change it, for example `bnested_query.parse(query, max_params: 5
 | `max_params` | 1000 | Parameters, without empty ones |
 | `max_index` | 999 | The highest array index, also for arrays from `[]` or `.List` |
 
-There is no limit for the length of the query. Keep `max_depth` below 1000, because `format`, `==` and `Show` use stack space for each level of the tree.
+There is no limit for the length of the query. Keep `max_depth` below 1000, because `format`, `==` and `Show` use stack space for each level of the tree. On a thread with less than the default 8 MB of stack, use a lower limit.
 
 ## Write a query
 

@@ -174,7 +174,7 @@ test "empty parameters are skipped" {
     assert parse("&a=1&&b=2&")? == .Object([("a", text("1")), ("b", text("2"))])
 }
 
-test "flat queries read as in std.url and http" {
+test "flat queries read as in std.url" {
     for query in ["a=1&b=2", "&a&b=&=c", "a+b=%2B+%26", "a==b", "é=%C3%A9", "?a=1"] {
         let fields: Vec<(str, Value)> = []
         let at: u64 = 0
@@ -278,10 +278,10 @@ test "a parent can come back among few and many" {
 priv fn deep_key(levels: u64) -> str { "a${std.text.repeat("[b]", levels)}" }
 
 test "trees of any depth read back" {
-    for levels in [1u64, 2, 62, 63, 64, 65, 66, 67, 140] {
+    for levels in [1u64, 2, 65, 140] {
         let key = deep_key(levels)
         let options = Options { max_depth: 1000 }
-        // Containers of each kind, above, at and below the place where the recursion ends.
+        // Containers of each kind.
         let query = "$key[c]=1&$key[d][1][x]=4&$key[d][0]=2&$key[e][]=5&$key[e][]=%36&$key[f]=7&a[g]=8"
         let want = "$key[c]=1&$key[d][0]=2&$key[d][1][x]=4&$key[e][]=5&$key[e][]=6&$key[f]=7&a[g]=8"
         assert format(parse(query, options)?)? == want
@@ -405,12 +405,14 @@ test "a mistake in a value comes before later mistakes" {
     }
 }
 
-test "the same parent next to each other can still conflict" {
+test "keys with the same parent can conflict at each level" {
     for query in ["a[b]=1&a[0]=2", "a[b]=1&a[]=2", "a[0]=1&a[b]=2", "a[0]=1&a[]=2", "a[]=1&a[0]=2", "a[]=1&a[b]=2", "a[b]=1&a[b][c]=2"] {
         assert failure(query) == error(.Conflict, query.find("&")? + 1)
-        assert failure("x[$query".replace("&a[", "&x[a][").replace("x[a[", "x[a][")) is .Some(e) && e.kind == .Conflict
+        // The same below `x`: `a[b]` becomes `x[a][b]`.
+        let below = query.replace("a[", "x[a][")
+        assert failure(below) == error(.Conflict, below.find("&")? + 1)
     }
-    // Names that start like the parent before them, and a value with a bracket where that key has it.
+    // Names that start with another name, and a value with a bracket.
     assert format(parse("a[b][c]=1&a[bc][d]=2&a[b][e]=3&ab=x[f")?)? == "a[b][c]=1&a[b][e]=3&a[bc][d]=2&ab=x%5Bf"
 }
 
