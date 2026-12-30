@@ -231,13 +231,12 @@ priv fn draw_part(mut t: std.Tape, kind: u64) -> str {
 }
 
 /// Many keys with one parent, in a mixed order. Sometimes one is gone, there twice or of another kind.
-/// Up to 32 names and more than 32 are found in different ways, and so are names with the same end. A flat
-/// query is read in another way if it has more than 64 names.
+/// Up to 32 names and more than 32 are found in different ways.
 priv fn draw_wide_query(mut t: std.Tape) -> str {
     let long = std.text.repeat("x", 100)
     let (start, end) = [("a[k", "]"), ("a[", "]"), ("k", ""), ("a[k", "-the-same-end]"), ("a[$long", "$long]"), (long.clone(), long.clone())][t.pick(6)].clone()
     let params: Vec<str> = []
-    for i in 0..2 + t.pick(if t.pick(4) == 3 { 160 } else { 60 }) { params.push("$start$i$end=$i") }
+    for i in 0..2 + t.pick(60) { params.push("$start$i$end=$i") }
     for i in 0..params.len() { params.swap(i, t.pick(params.len())) }
     match t.pick(5) {
         4 => params.push("a[]=x"),
@@ -255,7 +254,7 @@ priv fn draw_query(mut t: std.Tape) -> str {
         for _ in 0..t.pick(12) { query.push(draw_from(mut t, NASTY)) }
         return query
     }
-    // `parse` looks at 64 bytes at once, so the keys start at different places.
+    // `std` looks at blocks of bytes, so the keys start at different places.
     if t.pick(4) == 3 { query.push("pad=${std.text.repeat("p", t.pick(70))}") }
     // Most queries use one kind of part, because a mix fails early.
     let kind = t.pick(4)
@@ -372,15 +371,20 @@ priv fn count_neighbors(mut seen: Map<str, u64>, params: Vec<Param>) {
     }
 }
 
-/// Counts which of the ways to read a query `parse` has to take.
+/// Counts whether `parse` takes the short way for flat queries, or why it does not.
+priv fn count_flat(mut seen: Map<str, u64>, query: str, want: Want, options: Options) {
+    if query.contains("[") || query.contains("]") { return }
+    let way = if query.contains("%5") { "flat with %5" }
+        else if query.count("&") >= 32 { "flat with many parameters" }
+        else if options.repeated != .Fail { "flat with repeated" }
+        else { "flat" }
+    count(mut seen, if want is .Error(_) { "$way, error" } else { way })
+}
+
+/// Counts other things that a query without mistakes has.
 priv fn count_ways(mut seen: Map<str, u64>, query: str, params: Vec<Param>) {
-    let flat = !query.contains("[") && !query.contains("]")
-    let encoded = (query.contains("%5B") || query.contains("%5b"))
-    let fields = query.count("&") + 1
-    count(mut seen, if !flat { "brackets" } else if encoded { "only encoded brackets" } else if fields > 64 { "more than 64 flat fields" } else if fields > 32 { "33 to 64 flat fields" } else { "few flat fields" })
-    if !flat && encoded { count(mut seen, "both kinds of brackets") }
-    if params.len() > 128 { count(mut seen, "more than 128 parameters") }
-    let long = params.len() > 40 && [param.path[param.path.len() - 1] is .Name(name) && name.len() > 200 for param in params].contains(true)
+    if query.contains("%5B") || query.contains("%5b") { count(mut seen, if query.contains("[") { "both kinds of brackets" } else { "encoded brackets" }) }
+    let long = params.len() > 32 && [param.path[param.path.len() - 1] is .Name(name) && name.len() > 200 for param in params].contains(true)
     if long { count(mut seen, "many long names") }
     for param in params {
         if param.text.contains(" ") { count(mut seen, if param.text.len() > 64 { "long decoded value" } else { "short decoded value" }) }
@@ -432,18 +436,41 @@ test "parse does the same as a slow model" {
         t.show("want", want)
         t.show("got", got)
         count_query(mut seen, want, params, options)
+        count_flat(mut seen, query, want, options)
         if want is .Tree(_) { count_ways(mut seen, query, params) }
         agrees(got, want)
     }
     for label in ["Malformed", "Brackets", "Duplicate", "Conflict", "Gap", "several gaps", "TooDeep", "TooManyParams", "IndexTooLarge",
         "Repeated.First", "Repeated.Last", "Repeated.List", "nested tree", "many keys", "exactly max_depth", "exactly max_params",
-        "exactly max_index", "brackets", "only encoded brackets", "both kinds of brackets", "few flat fields", "short decoded value", "long decoded value",
+        "exactly max_index", "encoded brackets", "both kinds of brackets", "flat", "flat with repeated", "short decoded value", "long decoded value",
         "name after its neighbor", "index after its neighbor", "[] after its neighbor"] {
         std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true)
     }
-    // Fewer of these, because the model is slow for them.
-    for label in ["33 to 64 flat fields", "more than 64 flat fields", "more than 128 parameters", "many long names"] {
+    for label in ["flat, error", "flat with %5", "flat with many parameters", "many long names"] {
         std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 20, true)
+    }
+}
+
+/// The first of the short queries for which `parse` and the model differ.
+priv fn first_difference(options: Options) -> Option<str> {
+    let pieces: [str; 11] = ["a", "0", "[", "]", "&", "=", "%", "+", "5B", "é", "[]"]
+    let queries: Vec<str> = [""]
+    let i: u64 = 0
+    while i < queries.len() {
+        let query = queries[i].clone()
+        i += 1
+        if !agrees(try parse(query, options), model_parse(query, options)) { return .Some(query) }
+        if queries.len() < 12_000 {
+            for piece in pieces { queries.push("$query$piece") }
+        }
+    }
+    .None
+}
+
+test "each short query is read as in the slow model" {
+    for repeated in [Repeated.Fail, Repeated.First, Repeated.Last, Repeated.List] {
+        assert first_difference(Options { repeated }) == .None
+        assert first_difference(Options { repeated, max_depth: 1, max_params: 2, max_index: 0 }) == .None
     }
 }
 
@@ -523,7 +550,6 @@ const SPECIAL: [str; 18] = ["a", "b", "0", "1", "&", "=", "+", "%", " ", "#", "?
 /// Text with many of the characters that have a meaning in a query.
 priv fn draw_text(mut t: std.Tape) -> str {
     let out = ""
-    // `format` writes short and long text in different ways, with and without bytes that need an escape.
     if t.pick(4) == 3 { out.push(std.text.repeat(["a", "a", " b", "é"][t.pick(4)], t.pick(80))) }
     for _ in 0..t.pick(4) {
         if t.pick(4) == 3 { out.push(t.utf8(1)) } else { out.push(SPECIAL[t.pick(SPECIAL.len())]) }
@@ -556,16 +582,16 @@ priv fn draw_value(mut t: std.Tape, depth: u64, mistakes: bool) -> Value {
     .List(move items)
 }
 
-/// An `Object` with many names, and sometimes one of them twice. Up to 8, up to 64 and more names are
-/// compared in different ways, and so are many names with the same start and end.
+/// An `Object` with many names, and sometimes one of them twice. Up to 32 names and more are
+/// compared in different ways.
 priv fn draw_wide_object(mut t: std.Tape) -> Value {
     let long = if t.bool() { std.text.repeat("x", 100) } else { "" }
-    let names = ["k$long$i$long" for i in 0..1 + t.pick([10u64, 60, 150, 150][t.pick(4)])]
+    let names = ["k$long$i$long" for i in 0..1 + t.pick([10u64, 60][t.pick(2)])]
     if t.bool() { names.push(names[t.pick(names.len())].clone()) }
     .Object([(name.clone(), draw_value(mut t, 5, true)) for name in names])
 }
 
-/// Counts the ways to write text that `format` has to take.
+/// Counts the kinds of text that `format` writes.
 priv fn count_texts(mut seen: Map<str, u64>, value: Value, query: str) {
     if query.count("%") * 3 > query.len() / 2 && query.len() > 200 { count(mut seen, "many escapes") }
     match value {
@@ -592,9 +618,9 @@ test "format does the same as a slow model" {
         t.show("want", want)
         t.show("got", try format(tree))
         if tree is .Object(fields) {
-            let names = if fields.len() > 64 { "more than 64 names" } else if fields.len() > 8 { "9 to 64 names" } else { "few names" }
+            let names = if fields.len() > 32 { "many names" } else { "few names" }
             count(mut seen, names)
-            if fields.len() > 64 && fields[0].0.len() > 200 { count(mut seen, "many long names") }
+            if fields.len() > 32 && fields[0].0.len() > 200 { count(mut seen, "many long names") }
             if fields.len() == 1 && fields[0].1 is .Str(_) { count(mut seen, "one parameter") }
         }
         if want is .Ok(query) { count_texts(mut seen, tree, query) }
@@ -609,8 +635,7 @@ test "format does the same as a slow model" {
         })
         (try format(tree)) == want
     }
-    for label in ["NotObject", "Empty", "Name", "Duplicate", "nested query", "few names", "9 to 64 names",
-        "more than 64 names", "many long names", "one parameter", "long plain text", "long text with escapes", "short text with escapes",
+    for label in ["NotObject", "Empty", "Name", "Duplicate", "nested query", "few names", "many names", "many long names", "one parameter", "long plain text", "long text with escapes", "short text with escapes",
         "many escapes"] {
         std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true)
     }
@@ -634,6 +659,32 @@ priv fn tree_size(value: Value, depth: u64) -> Size {
 
 priv fn larger(a: Size, b: Size) -> Size {
     Size { params: a.params + b.params, depth: std.num.max(a.depth, b.depth), index: std.num.max(a.index, b.index) }
+}
+
+test "get_view and as_str find each value" {
+    let seen: Map<str, u64> = Map.new()
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        let tree = if t.bool() { draw_wide_object(mut t) } else { draw_value(mut t, 0, true) }
+        let name = ["a", "k0", "none"][t.pick(3)].clone()
+        t.show("tree", tree)
+        t.show("name", name)
+        let want: Option<Value> = .None
+        if tree is .Object(fields) {
+            for (key, value) in fields {
+                if want.is_none() && key == name { want = .Some(value.clone()) }
+            }
+        }
+        count(mut seen, if want.is_some() { "there" } else { "not there" })
+        let same = match tree.get_view(name) {
+            .Some(value) => want == .Some(value.to_owned()),
+            .None => want.is_none(),
+        }
+        same && match tree {
+            .Str(text) => tree.as_str() == .Some(text),
+            _ => tree.as_str().is_none(),
+        }
+    }
+    for label in ["there", "not there"] { std.test.assert_eq(label, (seen.lookup(label) ?? 0) >= 100, true) }
 }
 
 test "a tree reads back with limits of exactly its size, and fails with less" {

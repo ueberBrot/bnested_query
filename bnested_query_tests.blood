@@ -239,7 +239,6 @@ test "many keys stay fast" {
     assert format(tree)? == query
 }
 
-// Up to 32 names are compared one by one, and more are in a map.
 // A search through all names, or a search from the start for each `[`, would need much longer.
 @timeout(ms: 20_000)
 test "hostile keys stay fast" {
@@ -278,7 +277,6 @@ test "a parent can come back among few and many" {
 /// `a` with this many `[b]` below it.
 priv fn deep_key(levels: u64) -> str { "a${std.text.repeat("[b]", levels)}" }
 
-// `parse` uses recursion only for the first 64 levels.
 test "trees of any depth read back" {
     for levels in [1u64, 2, 62, 63, 64, 65, 66, 67, 140] {
         let key = deep_key(levels)
@@ -303,8 +301,6 @@ test "a gap is found in the array that comes last" {
 /// Text of `len` bytes, with `b` at `at`.
 priv fn text_with(len: u64, at: u64, b: str) -> str { "${std.text.repeat("x", at)}$b${std.text.repeat("x", len - at - 1)}" }
 
-// The search compares numbers that are made from the names, and names of different lengths in different
-// ways. A very long name gives a number only from its start and its end.
 test "names that differ in one byte are different" {
     for len in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 63, 64, 65, 135, 136, 137, 138, 200, 300] {
         let same = std.text.repeat("x", len)
@@ -323,7 +319,7 @@ test "names that differ in one byte are different" {
     }
 }
 
-// All these names get the same number, so the tables that find names have no place for most of them.
+// Below 33 names, names are compared one by one. With more, they are in a map or sorted.
 test "many names with the same start and end are different" {
     let side = std.text.repeat("s", 100)
     let names = ["$side${1000 + i}$side" for i in 0..600]
@@ -332,7 +328,6 @@ test "many names with the same start and end are different" {
             let query = ""
             let fields: Vec<(str, Value)> = []
             for i in 0..count {
-                // Other names in between, so that the table grows.
                 for name in ["k$i", names[i].clone(), "j$i"] {
                     fields.push((name.clone(), text("$i")))
                     query.push(if start == "" { "$name=$i&" } else { "a[$name]=$i&" })
@@ -354,17 +349,14 @@ test "many names with the same start and end are different" {
     }
 }
 
-// The names with the same number are found again after the table has grown, whichever names it had before.
-test "names stay known when the table grows" {
+test "a name is found before and after many others" {
     let first = std.text.join(["k$i" for i in 0..90], "&")
     let last = std.text.join(["k$i" for i in 90..700], "&")
-    for letter in ["a", "b", "c", "d", "e", "f", "g", "h"] {
-        let side = std.text.repeat(letter, 100)
-        let names = ["$side${1000 + i}$side" for i in 0..40]
-        let same = std.text.join(names, "&")
-        for query in ["$first&$same&$last&", "$same&$first&$last&"] {
-            for name in names { assert failure("$query$name") == error(.Duplicate, query.len()) }
-        }
+    let side = std.text.repeat("s", 100)
+    let names = ["$side${1000 + i}$side" for i in 0..40]
+    let same = std.text.join(names, "&")
+    for query in ["$first&$same&$last&", "$same&$first&$last&"] {
+        for name in names { assert failure("$query$name") == error(.Duplicate, query.len()) }
     }
 }
 
@@ -375,7 +367,7 @@ test "many parents can have the same names" {
     assert format(expected)? == query
 }
 
-// `parse` looks at 64 bytes at once.
+// `std` looks at blocks of bytes, so each byte is once at each place of a block.
 test "the bytes with a meaning are found at each place" {
     for before in 0..140 {
         let pad = std.text.repeat("p", before)
@@ -392,7 +384,6 @@ test "the bytes with a meaning are found at each place" {
     }
 }
 
-// Values are decoded after all keys are read.
 test "a mistake in a value comes before later mistakes" {
     for start in ["", "x[a]=1&", "x%5Ba%5D=1&"] {
         let at = start.len()
@@ -423,7 +414,6 @@ test "the same parent next to each other can still conflict" {
     assert format(parse("a[b][c]=1&a[bc][d]=2&a[b][e]=3&ab=x[f")?)? == "a[b][c]=1&a[b][e]=3&a[bc][d]=2&ab=x%5Bf"
 }
 
-// Escapes are written 16 bytes at once, and all of 16 bytes at once if each one needs an escape.
 test "text of each length reads back" {
     for len in 0..140 {
         for piece in ["x", " ", "é", "日", "x y", "x/", "~[x]", "abcdefghijklmno%"] {
@@ -446,8 +436,7 @@ test "text of each length reads back" {
     }
 }
 
-// The space for the query is a guess, and escapes make it too small.
-test "format makes room for everything" {
+test "a query of any size is written" {
     for name in ["n", "日本語日本語", std.text.repeat("é", 40), std.text.repeat("x", 90)] {
         let tree = text("")
         for i in 0..60 { tree = if i % 20 < 17 { .List([tree]) } else { one(name, tree) } }
