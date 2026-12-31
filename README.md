@@ -1,5 +1,7 @@
 # bnested_query
 
+[![BloodPkg](https://bloodpkg.org/badge/ueberbrot/bnested_query.svg)](https://bloodpkg.org/pkg/ueberbrot/bnested_query/)
+
 A Blood library that reads a query string with nested keys, such as `filter[status]=open&ids[]=1&ids[]=2`, into a tree, and writes a tree back.
 
 > [!WARNING]
